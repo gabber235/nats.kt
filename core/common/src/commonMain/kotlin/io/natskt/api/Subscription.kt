@@ -1,5 +1,6 @@
 package io.natskt.api
 
+import io.natskt.api.internal.InternalNatsApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.StateFlow
 
@@ -15,6 +16,14 @@ public interface Subscription : AutoCloseable {
 	 * Will auto-unsubscribe once nothing is collecting
 	 */
 	public val messages: Flow<Message>
+
+	/**
+	 * How many collectors receive this subscription's messages now. A message that arrives while
+	 * none is attached is dropped, so a caller that shares [messages] waits for one before it
+	 * causes a message to be sent here.
+	 */
+	@InternalNatsApi
+	public val collectors: StateFlow<Int>
 
 	public suspend fun unsubscribe()
 

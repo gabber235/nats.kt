@@ -36,6 +36,15 @@ internal open class PersistentRequestSubscription(
 
 	internal fun nextRequestSubject(): String = inboxPrefix + NUID.nextSequence()
 
+	/**
+	 * Waits until [inboxMessages] receives the inbox subscription's messages. Its sharing coroutine starts
+	 * dispatched, and the subscription drops a message no collector receives, so a reply that arrives
+	 * before the share attaches is lost.
+	 */
+	protected suspend fun awaitInboxShared() {
+		inboxSubscription.collectors.first { it > 0 }
+	}
+
 	override suspend fun request(
 		subject: String,
 		message: String?,
@@ -44,6 +53,7 @@ internal open class PersistentRequestSubscription(
 	): Message {
 		val replyTo = nextRequestSubject()
 		return withTimeout(timeoutMs) {
+			awaitInboxShared()
 			inboxMessages
 				// Publish only after the SharedFlow subscriber is registered. Using onStart races:
 				// the publish runs before subscription, so the server's reply can be dropped by

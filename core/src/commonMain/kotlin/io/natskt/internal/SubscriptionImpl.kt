@@ -4,6 +4,7 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.natskt.api.Message
 import io.natskt.api.Subject
 import io.natskt.api.Subscription
+import io.natskt.api.internal.InternalNatsApi
 import io.natskt.api.internal.OnSubscriptionStart
 import io.natskt.api.internal.OnSubscriptionStop
 import kotlinx.coroutines.CoroutineScope
@@ -53,6 +54,9 @@ internal class SubscriptionImpl(
 		)
 
 	override val isActive = MutableStateFlow(false)
+
+	@InternalNatsApi
+	override val collectors = bus.subscriptionCount
 
 	@Volatile
 	private var closed = false

@@ -85,6 +85,7 @@ internal class PullConsumerImpl(
 		val collected = ArrayList<JetStreamMessage>(batch)
 
 		withTimeoutOrNull(timeoutMillis) {
+			awaitInboxShared()
 			inboxMessages
 				// Publish only after the SharedFlow subscriber is registered to avoid a race
 				// where the server's first messages arrive before this collector attaches and
@@ -165,6 +166,9 @@ internal class PullConsumerImpl(
 				if (refill <= 0) return
 				launch { issuePull(refill) }
 			}
+
+			// Neither the first pull nor the watchdog's may go out before the share receives the inbox.
+			awaitInboxShared()
 
 			// If no inbound activity within 2× heartbeat, reissue the pull rather
 			// than terminating; the previous pull is treated as dead.
