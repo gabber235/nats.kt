@@ -52,7 +52,11 @@ internal open class PersistentRequestSubscription(
 	inboxSubscription: Subscription,
 ) : CanRequest,
 	AutoCloseable {
-	/** One inbox subscription and the share that hands its messages to every waiter. */
+	/**
+	 * One inbox subscription and the share that hands its messages to every waiter. [onEnded] runs
+	 * the moment the subscription fails, so a fresh inbox can serve new callers while the share still
+	 * hands a slow waiter what it held; it may run again when the share ends.
+	 */
 	protected class Inbox(
 		val subscription: Subscription,
 		scope: CoroutineScope,
@@ -84,20 +88,26 @@ internal open class PersistentRequestSubscription(
 				)
 
 		/**
-		 * `null` until the share receives the subscription's messages, then this inbox, or the
-		 * failure as soon as the subscription stops. The sharing coroutine starts dispatched, and the
-		 * subscription drops a message no collector receives, so a reply that arrives before the share
-		 * attaches is lost.
+		 * This inbox once the share receives the subscription's messages, and `null` before that or
+		 * once the subscription failed, when a fresh inbox replaces it. The sharing coroutine starts
+		 * dispatched, and the subscription drops a message no collector receives, so a reply that
+		 * arrives before the share attaches is lost.
 		 */
-		val attachment: Flow<Result<Inbox>?> =
+		val attachment: Flow<Inbox?> =
 			combine(subscription.collectors, subscription.failure, shareFailure) { collectors, failure, shareFailure ->
-				val error = failure ?: shareFailure
-				when {
-					error != null -> Result.failure(error)
-					collectors > 0 -> Result.success(this)
-					else -> null
-				}
+				this.takeIf { collectors > 0 && failure == null && shareFailure == null }
 			}
+
+		private val failureWatch =
+			scope.launch {
+				subscription.failure.filterNotNull().first()
+				onEnded(this@Inbox)
+			}
+
+		/** Stops watching for a failure once this inbox is no longer in use. */
+		fun discard() {
+			failureWatch.cancel()
+		}
 
 		fun nextReplySubject(): String = prefix + NUID.nextSequence()
 
@@ -135,18 +145,29 @@ internal open class PersistentRequestSubscription(
 	/** Replaces [inbox] with a fresh one, unless it was already replaced or this object ended. */
 	private fun retire(inbox: Inbox) {
 		val previous = slot.getAndUpdate { if (it is Slot.Open && it.inbox === inbox) Slot.Renewing else it }
-		if (previous is Slot.Open && previous.inbox === inbox) renew()
+		if (previous is Slot.Open && previous.inbox === inbox) {
+			inbox.discard()
+			renew()
+		}
 	}
 
 	private fun renew() {
 		js.client.scope.launch {
+			var settled = false
 			try {
 				while (!closed && !js.client.isClosed) {
 					try {
 						val inbox = newInbox(withTimeout(RENEW_ATTEMPT) { newSubscription(js.client) })
+						settled = true
 						// Store first: a close that ran meanwhile ended the slot, so the store fails here
 						// and this renewal unsubscribes; a close that runs after finds the inbox.
-						if (!slot.compareAndSet(Slot.Renewing, Slot.Open(inbox))) inbox.subscription.unsubscribeQuietly()
+						if (!slot.compareAndSet(Slot.Renewing, Slot.Open(inbox))) {
+							inbox.discard()
+							inbox.subscription.unsubscribeQuietly()
+						} else if (inbox.failure != null) {
+							// A failure before the store found no slot to retire; retiring again is harmless.
+							retire(inbox)
+						}
 						return@launch
 					} catch (e: TimeoutCancellationException) {
 						logger.warn { "Renewing a JetStream reply inbox timed out, retrying" }
@@ -159,7 +180,9 @@ internal open class PersistentRequestSubscription(
 				}
 			} finally {
 				// The renewal stopped without an inbox: this object or the client closed, or the scope ended.
-				slot.compareAndSet(Slot.Renewing, Slot.Ended(ConnectionClosedException("the client closed while renewing a JetStream reply inbox")))
+				if (!settled) {
+					slot.compareAndSet(Slot.Renewing, Slot.Ended(ConnectionClosedException("the client closed while renewing a JetStream reply inbox")))
+				}
 			}
 		}
 	}
@@ -169,8 +192,8 @@ internal open class PersistentRequestSubscription(
 
 	/**
 	 * Returns an inbox whose share receives the subscription's messages. Follows the inbox in use
-	 * as it is replaced, fails at once when it can no longer answer, and fails after [NO_INBOX_WAIT]
-	 * when no inbox becomes available.
+	 * as it is replaced, so a caller never attaches to a failed one. Fails once this object ended, and
+	 * after [NO_INBOX_WAIT] when no inbox becomes available.
 	 */
 	@OptIn(ExperimentalCoroutinesApi::class)
 	protected suspend fun attachedInbox(): Inbox {
@@ -179,7 +202,7 @@ internal open class PersistentRequestSubscription(
 				slot
 					.flatMapLatest { current ->
 						when (current) {
-							is Slot.Open -> current.inbox.attachment
+							is Slot.Open -> current.inbox.attachment.map { it?.let(Result.Companion::success) }
 							Slot.Renewing -> flowOf(null)
 							is Slot.Ended -> flowOf(Result.failure(current.error))
 						}
@@ -208,11 +231,19 @@ internal open class PersistentRequestSubscription(
 	override fun close() {
 		closed = true
 		val previous = slot.getAndUpdate { Slot.Ended(IllegalStateException("this JetStream object is closed")) }
-		if (previous is Slot.Open) js.client.scope.launch { previous.inbox.subscription.unsubscribeQuietly() }
+		if (previous is Slot.Open) {
+			previous.inbox.discard()
+			js.client.scope.launch { previous.inbox.subscription.unsubscribeQuietly() }
+		}
 	}
 
 	internal companion object {
-		/** How long one renewal attempt may take before it is abandoned and retried. */
+		/**
+		 * How long one renewal attempt may take before it is abandoned and retried. Not a hard bound:
+		 * when the connection's writer is full on a stalled socket, the SUB waits for room while
+		 * holding the subscription's lifecycle lock, and the abandoned attempt's cleanup waits for that
+		 * lock until the stale connection check closes the writer.
+		 */
 		private val RENEW_ATTEMPT = 5.seconds
 		private val RENEW_RETRY = 1.seconds
 

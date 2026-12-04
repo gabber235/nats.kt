@@ -72,7 +72,7 @@ class InboxOverflowTest {
 		}
 
 	@Test
-	fun `a consume and a request that start while an overflowing consume stalls end instead of hanging`() =
+	fun `a consume and a request that start while an overflowing consume stalls are served by a fresh inbox`() =
 		RemoteNatsHarness.runBlocking { server ->
 			withJetStreamClient(server) { _, js ->
 				val consumer = overflowingConsumer(js, "inbox_window")
@@ -92,8 +92,10 @@ class InboxOverflowTest {
 						runCatching { consumer.request(js.context.config.apiPrefix + "INFO", null, timeoutMs = 3_000) }
 					}
 
-				assertEndedWithoutHanging("the second consume", consumed.await())
-				assertEndedWithoutHanging("the request", requested.await())
+				val consumeOutcome = consumed.await()
+				val requestOutcome = requested.await()
+				assertTrue(consumeOutcome.isSuccess, "the second consume ended with ${consumeOutcome.exceptionOrNull()}")
+				assertTrue(requestOutcome.isSuccess, "the request ended with ${requestOutcome.exceptionOrNull()}")
 				release.complete(Unit)
 				stalled.join()
 			}
@@ -123,9 +125,9 @@ class InboxOverflowTest {
 		}
 
 	@Test
-	fun `a consume after the client closed during an inbox renewal ends instead of hanging`() =
+	fun `a consume on an overflowed object after its client closed ends instead of hanging`() =
 		RemoteNatsHarness.runBlocking { server ->
-			// The client runs in a scope it does not own, so disconnecting it leaves the renewal running.
+			// The client runs in a scope it does not own, so disconnecting it leaves the object's coroutines running.
 			val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default + CoroutineExceptionHandler { _, _ -> })
 			val client = connectedClient(server, scope)
 			try {
@@ -198,13 +200,4 @@ private suspend fun stallUntilOverflow(
 			}
 		}
 	}
-}
-
-/** A caller on a failed inbox receives the inbox's error or a fresh inbox's answer, never a timeout. */
-private fun assertEndedWithoutHanging(
-	caller: String,
-	outcome: Result<*>,
-) {
-	val error = outcome.exceptionOrNull() ?: return
-	assertIs<SlowConsumerException>(error, "$caller ended with $error")
 }
