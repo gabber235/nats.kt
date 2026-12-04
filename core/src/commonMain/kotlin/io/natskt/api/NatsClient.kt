@@ -114,8 +114,9 @@ public interface NatsClient {
 	public val scope: CoroutineScope
 
 	/**
-	 * True once the client stopped for good: [disconnect] ran or it gave up reconnecting. It sends
-	 * nothing after that, so work that waits for the connection to return can stop.
+	 * True once the client stopped reconnecting: [disconnect] ran or it gave up after its maximum
+	 * number of reconnects. Nothing returns the connection until a caller runs [connect] again, which
+	 * resets this to false, so work that waits for the connection to return can stop.
 	 */
 	@InternalNatsApi
 	public val isClosed: Boolean
