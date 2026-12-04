@@ -19,6 +19,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.channelFlow
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.onSubscription
+import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -53,10 +55,11 @@ internal class SubscriptionImpl(
 	/**
 	 * Holds messages for the collectors. A full buffer fails [emit] instead of dropping or
 	 * suspending: suspending would stall the connection's reader and every other subscription.
-	 * Without collectors nothing is held beyond the replay, as before.
+	 * Without collectors nothing is held beyond the replay, as before. A `null` follows the last
+	 * message after a [failure], so each collector first receives everything held for it.
 	 */
 	private val bus =
-		MutableSharedFlow<Message>(
+		MutableSharedFlow<Message?>(
 			replay = prefetchReplay,
 			extraBufferCapacity = extraBufferCapacity,
 			onBufferOverflow = BufferOverflow.SUSPEND,
@@ -79,20 +82,25 @@ internal class SubscriptionImpl(
 
 	override val messages: Flow<Message> =
 		channelFlow {
-			failure?.let { throw it }
 			val activeStateWatcherJob =
 				launch(start = CoroutineStart.UNDISPATCHED) {
 					// suspend until the status becomes active for the first time
 					isActive.filter { active -> active }.first()
 
 					isActive.filter { active -> !active }.collect {
-						// Messages already handed over are still received, then the failure if any.
-						channel.close(failure)
+						// After a failure the end marker closes the channel once the held messages are handed over.
+						if (failure == null) channel.close()
 					}
 				}
 
 			try {
-				bus.collect { message -> send(message) }
+				bus
+					// A collector that registers after the failure never receives the end marker.
+					.onSubscription { failure?.let { throw it } }
+					.takeWhile { message -> message != null }
+					.collect { message -> send(message!!) }
+				// The end marker arrived: what was handed over is still received, then the failure.
+				channel.close(failure)
 			} finally {
 				activeStateWatcherJob.cancel()
 			}
@@ -140,7 +148,7 @@ internal class SubscriptionImpl(
 
 	/**
 	 * Stops the subscription because it can no longer deliver every message: the server side
-	 * subscription ends and each collector receives [error] after the messages it already got.
+	 * subscription ends and each collector receives [error] after every message held for it.
 	 */
 	private fun fail(error: Throwable) {
 		logger.warn { "Stopping subscription $sid on ${subject.raw}: ${error.message}" }
@@ -148,6 +156,8 @@ internal class SubscriptionImpl(
 		closed = true
 		cancelStopIfAny()
 		scope.launch { ensureStopped() }
+		// Waits for room behind the held messages; emit adds nothing after the failure.
+		scope.launch { bus.emit(null) }
 	}
 
 	private suspend fun ensureStarted() =

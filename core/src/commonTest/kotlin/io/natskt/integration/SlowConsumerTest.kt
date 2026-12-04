@@ -13,12 +13,13 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 
 class SlowConsumerTest {
 	@OptIn(InternalNatsApi::class)
 	@Test
-	fun `a subscription whose collector falls behind its buffer ends with an error instead of skipping messages`() =
+	fun `a subscription whose collector falls behind its buffer delivers what it held and then ends with an error`() =
 		RemoteNatsHarness.runBlocking { server ->
 			val client = NatsClient { this.server = server.uri }
 			client.connect().getOrThrow()
@@ -59,8 +60,10 @@ class SlowConsumerTest {
 
 				val error = withTimeoutOrNull(10.seconds) { ended.await() }
 				assertIs<SlowConsumerException>(error, "received ${received.size} of $total messages without an error")
-				// Everything delivered before the error is the unbroken start of what was sent.
+				// Everything delivered before the error is the unbroken start of what was sent, and
+				// includes every message the subscription held when it fell behind.
 				assertEquals(List(received.size) { it }, received)
+				assertTrue(received.size >= error.capacity, "received ${received.size}, the buffer held ${error.capacity}")
 				job.cancel()
 			} finally {
 				client.disconnect()
