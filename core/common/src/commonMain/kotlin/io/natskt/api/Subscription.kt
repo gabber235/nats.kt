@@ -25,6 +25,14 @@ public interface Subscription : AutoCloseable {
 	@InternalNatsApi
 	public val collectors: StateFlow<Int>
 
+	/**
+	 * Why the subscription stopped on its own, such as a collector falling behind its buffer or a
+	 * failed start; `null` while it works. Set the moment it fails, before the collectors receive the
+	 * messages held for them and then this error at the end of [messages].
+	 */
+	@InternalNatsApi
+	public val failure: StateFlow<Throwable?>
+
 	public suspend fun unsubscribe()
 
 	/**

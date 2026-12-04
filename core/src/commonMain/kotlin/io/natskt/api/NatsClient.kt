@@ -113,6 +113,13 @@ public interface NatsClient {
 	@InternalNatsApi
 	public val scope: CoroutineScope
 
+	/**
+	 * True once the client stopped for good: [disconnect] ran or it gave up reconnecting. It sends
+	 * nothing after that, so work that waits for the connection to return can stop.
+	 */
+	@InternalNatsApi
+	public val isClosed: Boolean
+
 	public companion object {
 		internal operator fun invoke(config: ClientConfiguration): NatsClientImpl = NatsClientImpl(config)
 	}

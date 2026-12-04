@@ -28,12 +28,14 @@ import io.natskt.internal.SubscriptionImpl
 import io.natskt.internal.throwOnInvalidSubject
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.filter
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
@@ -41,6 +43,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlin.concurrent.atomics.AtomicLong
 import kotlin.concurrent.atomics.ExperimentalAtomicApi
@@ -61,6 +64,10 @@ internal class NatsClientImpl(
 		get() = _subscriptions
 
 	override val scope = configuration.scope
+
+	@InternalNatsApi
+	override val isClosed: Boolean
+		get() = connectionManager.reconnectJob?.let { it.isCancelled || it.isCompleted } ?: false
 
 	internal val connectionManager = ConnectionManagerImpl(configuration, _subscriptions, pendingRequests)
 
@@ -154,11 +161,15 @@ internal class NatsClientImpl(
 			)
 
 		if (eager) {
-			// suspend until the subscription becomes active
-			sub.isActive
-				.filter { active ->
-					active
-				}.first()
+			try {
+				// Suspend until the SUB went out, or fail with the reason it could not.
+				combine(sub.isActive, sub.failure) { active, failure -> active || failure != null }.first { it }
+				sub.failure.value?.let { throw it }
+			} catch (e: Throwable) {
+				// A subscribe that throws leaves no subscription behind, also when its caller stopped waiting.
+				withContext(NonCancellable) { runCatching { sub.unsubscribe() } }
+				throw e
+			}
 		}
 
 		return sub

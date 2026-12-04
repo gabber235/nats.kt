@@ -8,6 +8,7 @@ import io.natskt.api.Subscription
 import io.natskt.api.internal.InternalNatsApi
 import io.natskt.api.internal.OnSubscriptionStart
 import io.natskt.api.internal.OnSubscriptionStop
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -28,6 +29,7 @@ import kotlin.concurrent.Volatile
 
 private val logger = KotlinLogging.logger { }
 
+@OptIn(InternalNatsApi::class)
 internal class SubscriptionImpl(
 	override val subject: Subject,
 	override val queueGroup: String?,
@@ -57,6 +59,11 @@ internal class SubscriptionImpl(
 	 * suspending: suspending would stall the connection's reader and every other subscription.
 	 * Without collectors nothing is held beyond the replay, as before. A `null` follows the last
 	 * message after a [failure], so each collector first receives everything held for it.
+	 *
+	 * The end marker needs a free slot, and a slot frees only once every collector took the oldest
+	 * message. So after a failure a fast collector receives its error only when the slowest collector
+	 * catches up far enough to free one; until then it waits. Order and completeness still hold for
+	 * every collector: each receives every held message, then the error.
 	 */
 	private val bus =
 		MutableSharedFlow<Message?>(
@@ -77,8 +84,8 @@ internal class SubscriptionImpl(
 	private var remainingDeliveries: Int? = null
 
 	/** Why the subscription stopped on its own, which ends [messages] with this error. */
-	@Volatile
-	private var failure: Throwable? = null
+	@InternalNatsApi
+	override val failure = MutableStateFlow<Throwable?>(null)
 
 	override val messages: Flow<Message> =
 		channelFlow {
@@ -89,18 +96,18 @@ internal class SubscriptionImpl(
 
 					isActive.filter { active -> !active }.collect {
 						// After a failure the end marker closes the channel once the held messages are handed over.
-						if (failure == null) channel.close()
+						if (failure.value == null) channel.close()
 					}
 				}
 
 			try {
 				bus
 					// A collector that registers after the failure never receives the end marker.
-					.onSubscription { failure?.let { throw it } }
+					.onSubscription { failure.value?.let { throw it } }
 					.takeWhile { message -> message != null }
 					.collect { message -> send(message!!) }
 				// The end marker arrived: what was handed over is still received, then the failure.
-				channel.close(failure)
+				channel.close(failure.value)
 			} finally {
 				activeStateWatcherJob.cancel()
 			}
@@ -112,7 +119,16 @@ internal class SubscriptionImpl(
 
 	init {
 		if (eagerSubscribe) {
-			scope.launch { ensureStarted() }
+			scope.launch {
+				try {
+					ensureStarted()
+				} catch (e: CancellationException) {
+					throw e
+				} catch (e: Throwable) {
+					// Nothing collects yet, so the failure is how the subscriber learns the SUB never went out.
+					fail(e)
+				}
+			}
 		}
 
 		interestWatchJob =
@@ -131,7 +147,7 @@ internal class SubscriptionImpl(
 	}
 
 	override suspend fun emit(msg: Message) {
-		if (failure != null) return
+		if (failure.value != null) return
 		if (!bus.tryEmit(msg)) {
 			fail(SlowConsumerException(subject.raw, capacity))
 			return
@@ -147,12 +163,12 @@ internal class SubscriptionImpl(
 	}
 
 	/**
-	 * Stops the subscription because it can no longer deliver every message: the server side
-	 * subscription ends and each collector receives [error] after every message held for it.
+	 * Stops the subscription because it can no longer deliver every message, or never started: the
+	 * server side subscription ends and each collector receives [error] after every message held for it.
 	 */
 	private fun fail(error: Throwable) {
 		logger.warn { "Stopping subscription $sid on ${subject.raw}: ${error.message}" }
-		failure = error
+		failure.value = error
 		closed = true
 		cancelStopIfAny()
 		scope.launch { ensureStopped() }
