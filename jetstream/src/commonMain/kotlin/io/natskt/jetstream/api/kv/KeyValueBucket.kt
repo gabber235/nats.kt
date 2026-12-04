@@ -110,7 +110,8 @@ public interface KeyValueBucket : AutoCloseable {
 	 * Watches revisions for [key], emitting a [Flow] of entries including future updates.
 	 *
 	 * The flow is unbounded — it emits the initial snapshot followed by every subsequent update,
-	 * and stays open until the collector cancels.
+	 * and stays open until the collector cancels. Use [watchEvents] to learn when the initial
+	 * snapshot ends.
 	 */
 	public suspend fun watch(
 		key: String,
@@ -127,6 +128,30 @@ public interface KeyValueBucket : AutoCloseable {
 		keys: List<String>,
 		config: KeyValueWatchConfig = KeyValueWatchConfig.Default,
 	): Flow<KeyValueEntry>
+
+	/**
+	 * Watches revisions for [key] like [watch], and also reports when the initial replay ends.
+	 *
+	 * The flow emits a [KeyValueWatchEvent.Update] for every replayed entry, then exactly one
+	 * [KeyValueWatchEvent.CaughtUp] once every entry that matched when the watch started has been
+	 * delivered, then an [KeyValueWatchEvent.Update] for each live change. [KeyValueWatchEvent.CaughtUp]
+	 * comes first when nothing matches (an empty bucket, or a filter that matches no key) and when
+	 * [KeyValueWatchOption.UpdatesOnly] skips the replay. It plays the role of the nil entry that the
+	 * Go client sends and the `endOfData` callback of the Java client.
+	 */
+	public suspend fun watchEvents(
+		key: String,
+		config: KeyValueWatchConfig = KeyValueWatchConfig.Default,
+	): Flow<KeyValueWatchEvent>
+
+	/**
+	 * Watches revisions for any key in [keys] like [watch], and also reports when the initial
+	 * replay ends. See the single key [watchEvents] for the order of events.
+	 */
+	public suspend fun watchEvents(
+		keys: List<String>,
+		config: KeyValueWatchConfig = KeyValueWatchConfig.Default,
+	): Flow<KeyValueWatchEvent>
 
 	/**
 	 * Watches every key in the bucket. Equivalent to `watch(">", config)`.
@@ -179,4 +204,15 @@ public interface KeyValueBucket : AutoCloseable {
 
 	/** Releases any persistent request subscription associated with this bucket instance. */
 	override fun close()
+}
+
+/** One event of [KeyValueBucket.watchEvents]. */
+public sealed interface KeyValueWatchEvent {
+	/** A replayed or live revision of a watched key, including delete and purge markers. */
+	public data class Update(
+		public val entry: KeyValueEntry,
+	) : KeyValueWatchEvent
+
+	/** Every entry that matched when the watch started has been delivered; later updates are live. */
+	public data object CaughtUp : KeyValueWatchEvent
 }
