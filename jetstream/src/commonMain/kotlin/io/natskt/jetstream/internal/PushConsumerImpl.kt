@@ -16,6 +16,8 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.flow.onEach
 import kotlinx.coroutines.launch
 import kotlin.concurrent.Volatile
@@ -70,8 +72,9 @@ internal class PushConsumerImpl(
 								try {
 									send(wrapJetstreamMessage(msg, js))
 								} finally {
-									delivering = false
+									// Refresh first, so the watchdog never sees an idle consumer with a stale time.
 									lastActivity = Clock.System.now()
+									delivering = false
 								}
 							}
 							else -> {}
@@ -104,17 +107,15 @@ internal class PushConsumerImpl(
 	 * Ends [messages] with a [JetStreamHeartbeatException] once the server sent nothing for three
 	 * idle heartbeat intervals, for example because it dropped the consumer or the client missed
 	 * its traffic across a reconnect. Time spent waiting for the collector does not count, since
-	 * heartbeats are not read meanwhile. Does nothing for a consumer without an idle heartbeat.
+	 * heartbeats are not read meanwhile. Waits without polling while the consumer has no idle heartbeat.
 	 * The owner unsubscribes through [close], as it does for any other end of [messages]; doing it
 	 * here could end the delivery loop first and lose the error.
 	 */
 	private suspend fun heartbeatWatchdog() {
 		while (true) {
-			val interval = heartbeatInterval
-			if (interval == null || interval <= Duration.ZERO) {
-				delay(1000)
-				continue
-			}
+			val interval =
+				heartbeatInterval?.takeIf { it > Duration.ZERO }
+					?: info.mapNotNull { it?.config?.idleHeartbeat?.takeIf { beat -> beat > Duration.ZERO } }.first()
 			delay(interval)
 
 			val timeout = interval * MISSED_HEARTBEATS
