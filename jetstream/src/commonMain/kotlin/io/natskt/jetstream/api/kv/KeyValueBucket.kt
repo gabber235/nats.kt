@@ -111,7 +111,9 @@ public interface KeyValueBucket : AutoCloseable {
 	 *
 	 * The flow is unbounded — it emits the initial snapshot followed by every subsequent update,
 	 * and stays open until the collector cancels. Use [watchEvents] to learn when the initial
-	 * snapshot ends.
+	 * snapshot ends. The flow ends with a
+	 * [io.natskt.jetstream.api.consumer.JetStreamHeartbeatException] when the server stops sending
+	 * the watch's idle heartbeats.
 	 */
 	public suspend fun watch(
 		key: String,
@@ -138,6 +140,10 @@ public interface KeyValueBucket : AutoCloseable {
 	 * comes first when nothing matches (an empty bucket, or a filter that matches no key) and when
 	 * [KeyValueWatchOption.UpdatesOnly] skips the replay. It plays the role of the nil entry that the
 	 * Go client sends and the `endOfData` callback of the Java client.
+	 *
+	 * The flow ends with a [io.natskt.jetstream.api.consumer.JetStreamHeartbeatException] when the
+	 * server stops sending the watch's idle heartbeats, for example because it dropped the watch's
+	 * consumer. Watch again to start over with a fresh replay.
 	 */
 	public suspend fun watchEvents(
 		key: String,

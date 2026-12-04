@@ -3,12 +3,15 @@ package io.natskt.jetstream.integration
 import harness.RemoteNatsHarness
 import harness.runBlocking
 import io.natskt.jetstream.api.JetStreamClient
+import io.natskt.jetstream.api.consumer.JetStreamHeartbeatException
 import io.natskt.jetstream.api.kv.KeyValueBucket
 import io.natskt.jetstream.api.kv.KeyValueOperation
 import io.natskt.jetstream.api.kv.KeyValueWatchConfig
 import io.natskt.jetstream.api.kv.KeyValueWatchEvent
 import io.natskt.jetstream.api.kv.KeyValueWatchOption
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.flow.transformWhile
@@ -16,10 +19,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
 import kotlin.time.Duration.Companion.seconds
 
 /**
- * Covers [KeyValueBucket.watchEvents]: the caught up marker that ends the initial replay.
+ * Covers [KeyValueBucket.watchEvents]: the caught up marker that ends the initial replay, and the
+ * idle heartbeat check that ends a watch whose consumer the server no longer feeds.
  */
 class KvWatchEventsTest {
 	private var counter = 1
@@ -189,6 +195,90 @@ class KvWatchEventsTest {
 					assertEquals("a=new", events.receive())
 				}
 				job.cancel()
+			}
+		}
+
+	@Test
+	fun `a watch whose consumer the server dropped ends with a heartbeat error`() =
+		RemoteNatsHarness.runBlocking { server ->
+			withJetStreamClient(server) { _, js ->
+				val bucket = js.bucket("WE_DROPPED")
+				bucket.put("a", "1".encodeToByteArray())
+
+				val caughtUp = CompletableDeferred<Unit>()
+				val ended = CompletableDeferred<Throwable?>()
+				val job =
+					launch {
+						try {
+							bucket.watchEvents(">").collect {
+								if (it == KeyValueWatchEvent.CaughtUp) caughtUp.complete(Unit)
+							}
+							ended.complete(null)
+						} catch (e: Throwable) {
+							ended.complete(e)
+						}
+					}
+
+				withTimeout(5.seconds) { caughtUp.await() }
+				val streamName = "KV_${bucket.name}"
+				for (consumer in js.manager.getConsumerNames(streamName)) {
+					js.manager.deleteConsumer(streamName, consumer)
+				}
+
+				// The watch uses a 5 second idle heartbeat and gives up after three missed beats.
+				val error = withTimeout(30.seconds) { ended.await() }
+				assertFailsWith<JetStreamHeartbeatException> { error?.let { throw it } ?: error("the watch completed") }
+				job.cancel()
+			}
+		}
+
+	@Test
+	fun `an idle watch stays open while heartbeats arrive`() =
+		RemoteNatsHarness.runBlocking { server ->
+			withJetStreamClient(server) { _, js ->
+				val bucket = js.bucket("WE_IDLE")
+
+				val events = Channel<String>(Channel.UNLIMITED)
+				val failure = CompletableDeferred<Throwable?>()
+				val job =
+					launch {
+						try {
+							bucket.watchEvents(">").collect { events.send(it.describe()) }
+						} catch (e: Throwable) {
+							failure.complete(e)
+						}
+					}
+
+				assertEquals("caught up", withTimeout(5.seconds) { events.receive() })
+				// Longer than three heartbeat intervals with no data.
+				delay(20.seconds)
+				assertNull(if (failure.isCompleted) failure.await() else null)
+				bucket.put("a", "1".encodeToByteArray())
+				assertEquals("a=1", withTimeout(5.seconds) { events.receive() })
+				job.cancel()
+			}
+		}
+
+	@Test
+	fun `a watch stays open while its collector is slower than the heartbeat check`() =
+		RemoteNatsHarness.runBlocking { server ->
+			withJetStreamClient(server) { _, js ->
+				val bucket = js.bucket("WE_SLOW")
+				// More entries than the consumer buffers, so delivery waits on the collector.
+				repeat(200) { bucket.put("k$it", "v".encodeToByteArray()) }
+
+				val events =
+					withTimeout(60.seconds) {
+						bucket
+							.watchEvents(">")
+							.transformWhile {
+								// Longer than three heartbeat intervals on the first entry.
+								if (it is KeyValueWatchEvent.Update && it.entry.key == "k0") delay(20.seconds)
+								emit(it)
+								it != KeyValueWatchEvent.CaughtUp
+							}.toList()
+					}
+				assertEquals(201, events.size)
 			}
 		}
 }
