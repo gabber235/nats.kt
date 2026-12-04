@@ -119,8 +119,11 @@ internal class PushConsumerImpl(
 			delay(interval)
 
 			val timeout = interval * MISSED_HEARTBEATS
+			// Read delivering first: a delivery refreshes lastActivity before it clears delivering, so
+			// once delivering reads false, the lastActivity read after it is at least that fresh.
+			val busy = delivering
 			val silence = Clock.System.now() - (lastActivity ?: continue)
-			if (!delivering && silence > timeout) {
+			if (!busy && silence > timeout) {
 				throw JetStreamHeartbeatException(
 					"PushConsumer($streamName/$name) received no heartbeat for $silence",
 				)
