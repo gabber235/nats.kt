@@ -332,13 +332,19 @@ internal class NatsClientImpl(
 
 			require(subscriptions[sid] == null) { "subscription is triggering onStart twice" }
 			_subscriptions[sid] = sub
-			connectionManager.send(
-				ClientOperation.SubOp(
-					sid = sid,
-					subject = subject,
-					queueGroup = queueGroup,
-				),
-			)
+			try {
+				connectionManager.send(
+					ClientOperation.SubOp(
+						sid = sid,
+						subject = subject,
+						queueGroup = queueGroup,
+					),
+				)
+			} catch (e: Throwable) {
+				// The SUB never went out, so the subscription never started and nothing will stop it.
+				_subscriptions.remove(sid)
+				throw e
+			}
 		}
 
 	private val onSubscriptionStop =

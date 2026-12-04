@@ -170,6 +170,8 @@ internal class SubscriptionImpl(
 		logger.warn { "Stopping subscription $sid on ${subject.raw}: ${error.message}" }
 		failure.value = error
 		closed = true
+		// Stopping below skips a subscription that never started, which still watches its collectors.
+		interestWatchJob?.cancel()
 		cancelStopIfAny()
 		scope.launch { ensureStopped() }
 		// Waits for room behind the held messages; emit adds nothing after the failure.
@@ -217,6 +219,8 @@ internal class SubscriptionImpl(
 
 	override suspend fun unsubscribe() {
 		closed = true
+		// Stopping below skips a subscription that never started, which still watches its collectors.
+		interestWatchJob?.cancel()
 		cancelStopIfAny()
 		ensureStopped()
 	}
