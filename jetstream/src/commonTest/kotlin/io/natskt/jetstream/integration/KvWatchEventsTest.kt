@@ -2,6 +2,7 @@ package io.natskt.jetstream.integration
 
 import harness.RemoteNatsHarness
 import harness.runBlocking
+import io.natskt.api.SlowConsumerException
 import io.natskt.jetstream.api.JetStreamClient
 import io.natskt.jetstream.api.consumer.JetStreamHeartbeatException
 import io.natskt.jetstream.api.kv.KeyValueBucket
@@ -20,6 +21,7 @@ import kotlinx.coroutines.withTimeout
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.time.Duration.Companion.seconds
 
@@ -281,4 +283,38 @@ class KvWatchEventsTest {
 				assertEquals(201, events.size)
 			}
 		}
+
+	@Test
+	fun `a watch that falls behind its buffer ends with an error instead of skipping entries`() =
+		RemoteNatsHarness.runBlocking { server ->
+			withJetStreamClient(server) { _, js ->
+				val bucket = js.bucket("WE_OVERFLOW")
+				val total = 5000
+				repeat(total) { bucket.put("k$it", "v".encodeToByteArray()) }
+
+				val keys = mutableListOf<String>()
+				val error =
+					runCatching {
+						withTimeout(60.seconds) {
+							bucket.watchEvents(">").collect {
+								when (it) {
+									KeyValueWatchEvent.CaughtUp -> throw CaughtUpBeforeError(keys.size)
+									is KeyValueWatchEvent.Update -> {
+										// Stall on the first entry while the server keeps sending.
+										if (keys.isEmpty()) delay(5.seconds)
+										keys += it.entry.key
+									}
+								}
+							}
+						}
+					}.exceptionOrNull()
+				assertIs<SlowConsumerException>(error, "the watch ended with $error")
+				// Everything delivered before the error is the unbroken start of the replay.
+				assertEquals(List(keys.size) { "k$it" }, keys)
+			}
+		}
+
+	private class CaughtUpBeforeError(
+		received: Int,
+	) : RuntimeException("caught up after $received entries")
 }

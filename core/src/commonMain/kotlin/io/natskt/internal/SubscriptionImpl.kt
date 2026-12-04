@@ -2,6 +2,7 @@ package io.natskt.internal
 
 import io.github.oshai.kotlinlogging.KotlinLogging
 import io.natskt.api.Message
+import io.natskt.api.SlowConsumerException
 import io.natskt.api.Subject
 import io.natskt.api.Subscription
 import io.natskt.api.internal.InternalNatsApi
@@ -46,11 +47,19 @@ internal class SubscriptionImpl(
 	extraBufferCapacity: Int = 1024,
 ) : Subscription,
 	InternalSubscriptionHandler {
+	/** How many messages the subscription holds for its slowest collector. */
+	private val capacity = prefetchReplay + extraBufferCapacity
+
+	/**
+	 * Holds messages for the collectors. A full buffer fails [emit] instead of dropping or
+	 * suspending: suspending would stall the connection's reader and every other subscription.
+	 * Without collectors nothing is held beyond the replay, as before.
+	 */
 	private val bus =
 		MutableSharedFlow<Message>(
 			replay = prefetchReplay,
 			extraBufferCapacity = extraBufferCapacity,
-			onBufferOverflow = BufferOverflow.DROP_OLDEST,
+			onBufferOverflow = BufferOverflow.SUSPEND,
 		)
 
 	override val isActive = MutableStateFlow(false)
@@ -64,15 +73,21 @@ internal class SubscriptionImpl(
 	@Volatile
 	private var remainingDeliveries: Int? = null
 
+	/** Why the subscription stopped on its own, which ends [messages] with this error. */
+	@Volatile
+	private var failure: Throwable? = null
+
 	override val messages: Flow<Message> =
 		channelFlow {
+			failure?.let { throw it }
 			val activeStateWatcherJob =
 				launch(start = CoroutineStart.UNDISPATCHED) {
 					// suspend until the status becomes active for the first time
 					isActive.filter { active -> active }.first()
 
 					isActive.filter { active -> !active }.collect {
-						channel.close()
+						// Messages already handed over are still received, then the failure if any.
+						channel.close(failure)
 					}
 				}
 
@@ -108,7 +123,11 @@ internal class SubscriptionImpl(
 	}
 
 	override suspend fun emit(msg: Message) {
-		bus.emit(msg)
+		if (failure != null) return
+		if (!bus.tryEmit(msg)) {
+			fail(SlowConsumerException(subject.raw, capacity))
+			return
+		}
 		val current = remainingDeliveries ?: return
 		val next = current - 1
 		if (next <= 0) {
@@ -117,6 +136,18 @@ internal class SubscriptionImpl(
 		} else {
 			remainingDeliveries = next
 		}
+	}
+
+	/**
+	 * Stops the subscription because it can no longer deliver every message: the server side
+	 * subscription ends and each collector receives [error] after the messages it already got.
+	 */
+	private fun fail(error: Throwable) {
+		logger.warn { "Stopping subscription $sid on ${subject.raw}: ${error.message}" }
+		failure = error
+		closed = true
+		cancelStopIfAny()
+		scope.launch { ensureStopped() }
 	}
 
 	private suspend fun ensureStarted() =
