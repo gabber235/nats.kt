@@ -167,7 +167,7 @@ internal class SubscriptionImpl(
 	 * Stops the subscription because it can no longer deliver every message, or never started: the
 	 * server side subscription ends and each collector receives [error] after every message held for it.
 	 */
-	private fun fail(error: Throwable) {
+	override fun fail(error: Throwable) {
 		logger.warn { "Stopping subscription $sid on ${subject.raw}: ${error.message}" }
 		failure.value = error
 		closed = true

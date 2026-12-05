@@ -37,7 +37,6 @@ import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
-import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
@@ -87,11 +86,18 @@ internal class ProtocolEngineImpl(
 
 	private var rttMeasureStart: Instant? = null
 
-	/** Orders SUBs on this connection, so each subscription is subscribed on it exactly once. */
+	/**
+	 * Orders SUB and UNSUB on this connection: each subscription is subscribed on it exactly once, and
+	 * an UNSUB never overtakes the SUB it ends. It also covers opening the connection, so nothing
+	 * reaches the writer before CONNECT and the subscriptions sent again.
+	 */
 	private val subscribing = Mutex()
 
-	/** The sids this connection sent a SUB for. Guarded by [subscribing]. */
-	private val subscribed = HashSet<String>()
+	/**
+	 * The sids subscribed on this connection and not yet unsubscribed. Guarded by [subscribing].
+	 * Internal so tests can check that it stays bounded.
+	 */
+	internal val subscribed = HashSet<String>()
 
 	@Volatile
 	private var outstandingPings: Int = 0
@@ -175,48 +181,73 @@ internal class ProtocolEngineImpl(
 	}
 
 	override suspend fun send(op: ClientOperation) {
-		if (op is ClientOperation.SubOp) {
-			// A subscription registered while this connection opened was already subscribed by resubscribe.
-			subscribing.withLock {
-				if (op.sid in subscribed) return
-				write(op)
-				subscribed += op.sid
-			}
-		} else {
-			write(op)
+		when (op) {
+			is ClientOperation.SubOp ->
+				subscribing.withLock {
+					// A subscription registered while this connection opened was already subscribed by open.
+					if (op.sid in subscribed) return
+					write(op)
+					subscribed += op.sid
+				}
+
+			is ClientOperation.UnSubOp ->
+				subscribing.withLock {
+					// A limited UNSUB leaves the subscription on the server until its last message.
+					if (op.maxMsgs == null) subscribed -= op.sid
+					write(op)
+				}
+
+			else -> write(op)
 		}
 	}
 
 	private suspend fun write(op: ClientOperation) {
 		val commands = writerCommands ?: throw ConnectionClosedException("cannot send with no connection open")
+		commands.enqueue(op)
+	}
+
+	/**
+	 * Queues [op] for the writer. A writer that stopped closed this channel, with the write error as
+	 * its cause when a write failed, and sending then rethrows that cause; either way the connection
+	 * is gone, so this raises [ConnectionClosedException] and callers treat it as an outage.
+	 */
+	@OptIn(DelicateCoroutinesApi::class)
+	private suspend fun Channel<OutboundCommand>.enqueue(op: ClientOperation) {
 		try {
-			commands.send(OutboundCommand.Op(op))
-		} catch (e: ClosedSendChannelException) {
+			send(OutboundCommand.Op(op))
+		} catch (e: CancellationException) {
+			throw e
+		} catch (e: Throwable) {
+			if (!isClosedForSend) throw e
 			throw ConnectionClosedException("the connection closed", e)
 		}
 	}
 
 	/**
-	 * Subscribes every registered subscription on this connection, with the limit of one that
-	 * unsubscribes after a number of messages. The server forgets a client's subscriptions when its
-	 * connection ends, so without this every subscription would stall silently after a reconnect.
-	 * Runs right after CONNECT, ahead of the PING whose PONG marks the connection as connected, as the
-	 * Go and Java clients resend their subscriptions before they report a reconnect. A subscription
-	 * whose own SUB already went out on this connection is skipped, and one that unsubscribed is no
-	 * longer registered.
+	 * Queues CONNECT and then subscribes every registered subscription on [commands], with the limit
+	 * of one that unsubscribes after a number of messages, and only then makes the writer reachable
+	 * for [send]. The server forgets a client's subscriptions when its connection ends, so without this
+	 * every subscription would stall silently after a reconnect. Runs ahead of the PING whose PONG
+	 * marks the connection as connected, and ahead of any publish, as nats.go resends its
+	 * subscriptions before it flushes pending publishes and reports the reconnect. Holding
+	 * [subscribing] throughout means a subscription registered meanwhile is either in this pass or
+	 * sends its own SUB once the writer is reachable; one that unsubscribed is no longer registered.
 	 */
-	private suspend fun resubscribe() =
-		subscribing.withLock {
-			for ((sid, subscription) in subscriptions) {
-				if (sid in subscribed) continue
-				val remaining = subscription.remainingDeliveries
-				// The subscription is ending; the server would deliver nothing more to it.
-				if (remaining == 0) continue
-				write(ClientOperation.SubOp(subject = subscription.subject.raw, queueGroup = subscription.queueGroup, sid = sid))
-				if (remaining != null) write(ClientOperation.UnSubOp(sid, remaining))
-				subscribed += sid
-			}
+	private suspend fun open(
+		connect: ClientOperation.ConnectOp,
+		commands: Channel<OutboundCommand>,
+	) = subscribing.withLock {
+		commands.enqueue(connect)
+		for ((sid, subscription) in subscriptions) {
+			val remaining = subscription.remainingDeliveries
+			// The subscription is ending; the server would deliver nothing more to it.
+			if (remaining == 0) continue
+			commands.enqueue(ClientOperation.SubOp(subject = subscription.subject.raw, queueGroup = subscription.queueGroup, sid = sid))
+			if (remaining != null) commands.enqueue(ClientOperation.UnSubOp(sid, remaining))
+			subscribed += sid
 		}
+		writerCommands = commands
+	}
 
 	override suspend fun start() {
 		state.mutate { phase = ConnectionPhase.Connecting }
@@ -291,15 +322,15 @@ internal class ProtocolEngineImpl(
 					return
 				}
 
-		startWriter(requireNotNull(transport))
+		val commands = startWriter(requireNotNull(transport))
 
 		runCatching {
-			send(connect)
-			resubscribe()
+			open(connect, commands)
 			flushWriter()
 		}.onFailure {
 			logger.error(it) { "failed to send CONNECT to ${address.url}" }
 			state.mutate { phase = ConnectionPhase.Failed }
+			commands.close()
 			runCatching { stopWriter() }
 			runCatching { transport?.close() }
 			if (!closed.isCompleted) {
@@ -495,14 +526,16 @@ internal class ProtocolEngineImpl(
 		ack.await()
 	}
 
-	private fun startWriter(transport: Transport) {
-		if (writerJob?.isActive == true && writerCommands != null) return
+	/**
+	 * Starts the writer for [transport] and returns its queue. [send] cannot reach the writer until
+	 * [open] queued CONNECT and the subscriptions on it.
+	 */
+	private fun startWriter(transport: Transport): Channel<OutboundCommand> {
 		val commands =
 			Channel<OutboundCommand>(
 				capacity = operationBufferCapacity,
 				onBufferOverflow = BufferOverflow.SUSPEND,
 			)
-		writerCommands = commands
 		val buffer = TransportWriteBuffer(transport, writeBufferLimitBytes)
 		writerJob =
 			scope.launch {
@@ -535,6 +568,7 @@ internal class ProtocolEngineImpl(
 					commands.close()
 				}
 			}
+		return commands
 	}
 
 	private suspend inline fun handle(

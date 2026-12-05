@@ -3,15 +3,21 @@ package io.natskt.integration
 import harness.RemoteNatsHarness
 import harness.runBlocking
 import io.natskt.NatsClient
+import io.natskt.api.ConnectionClosedException
+import io.natskt.api.ConnectionPhase
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
@@ -47,6 +53,37 @@ class SubscribeOnClosedClientTest {
 
 				assertEquals(ATTEMPTS, failed, "every subscribe on the closed client fails")
 				assertEquals(emptySet(), client.subscriptions.keys - before, "subscriptions left by failed subscribes")
+			} finally {
+				clientScope.cancel()
+			}
+		}
+
+	@Test
+	fun `subscriptions fail once the client runs out of reconnects`() =
+		RemoteNatsHarness.runBlocking { server ->
+			val clientScope = CoroutineScope(SupervisorJob() + Dispatchers.Default + CoroutineExceptionHandler { _, _ -> })
+			val client =
+				NatsClient {
+					this.server = server.uri
+					connectTimeout = 2.seconds
+					maxReconnects = 2
+					reconnectDebounce = 1.seconds
+					scope = clientScope
+				}
+			try {
+				client.connect().getOrThrow()
+				val before = client.subscribe("outage.before", replayBuffer = 0, unsubscribeOnLastCollector = false)
+
+				server.closeAsync()
+				withTimeout(10.seconds) { client.connectionState.first { it.phase != ConnectionPhase.Connected } }
+				val during = client.subscribe("outage.during", replayBuffer = 0, unsubscribeOnLastCollector = false)
+
+				for ((name, subscription) in listOf("before" to before, "during" to during)) {
+					val outcome = withTimeoutOrNull(20.seconds) { runCatching { subscription.messages.collect { } } }
+					assertNotNull(outcome, "the subscription made $name the outage ends once the client gives up")
+					assertIs<ConnectionClosedException>(outcome.exceptionOrNull(), "why the subscription made $name the outage ended")
+				}
+				assertEquals(emptySet(), client.subscriptions.keys, "subscriptions left once the client gave up")
 			} finally {
 				clientScope.cancel()
 			}

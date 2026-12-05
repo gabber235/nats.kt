@@ -12,4 +12,10 @@ interface InternalSubscriptionHandler : Subscription {
 	 * limit again after the subscription's SUB.
 	 */
 	val remainingDeliveries: Int?
+
+	/**
+	 * Stops the subscription because nothing more can reach it, such as when the client stops
+	 * reconnecting: each collector receives [error] after every message held for it.
+	 */
+	fun fail(error: Throwable)
 }

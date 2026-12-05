@@ -67,7 +67,7 @@ internal class NatsClientImpl(
 
 	@InternalNatsApi
 	override val isClosed: Boolean
-		get() = connectionManager.reconnectJob?.let { it.isCancelled || it.isCompleted } ?: false
+		get() = connectionManager.stoppedReconnecting || connectionManager.reconnectJob?.let { it.isCancelled || it.isCompleted } ?: false
 
 	internal val connectionManager = ConnectionManagerImpl(configuration, _subscriptions, pendingRequests)
 
@@ -342,7 +342,8 @@ internal class NatsClientImpl(
 				)
 			} catch (e: ConnectionClosedException) {
 				// Between connections the next connection subscribes every registered subscription, so
-				// this one starts and is subscribed once the client reconnects.
+				// this one starts and is subscribed once the client reconnects. When no connection
+				// follows, the client fails every registered subscription; one it missed fails here.
 				if (!isClosed) return@OnSubscriptionStart
 				_subscriptions.remove(sid)
 				throw e

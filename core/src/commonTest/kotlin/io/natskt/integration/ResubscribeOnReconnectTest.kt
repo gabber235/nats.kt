@@ -11,9 +11,11 @@ import io.ktor.utils.io.writeFully
 import io.natskt.NatsClient
 import io.natskt.api.ConnectionPhase
 import io.natskt.api.Subscription
+import io.natskt.client.NatsClientImpl
 import io.natskt.client.NatsServerAddress
 import io.natskt.client.SocketKeepAliveConfig
 import io.natskt.client.TlsConfig
+import io.natskt.client.connection.ProtocolEngineImpl
 import io.natskt.client.transport.TcpTransport
 import io.natskt.client.transport.Transport
 import io.natskt.client.transport.TransportFactory
@@ -23,17 +25,22 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
+import kotlinx.io.IOException
 import kotlinx.io.readByteArray
 import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import io.natskt.api.NatsClient as ApiNatsClient
@@ -106,6 +113,79 @@ class ResubscribeOnReconnectTest {
 			assertTrue(subscribed >= 0, "SUB for the limited subscription after the reconnect: $after")
 			assertEquals("UNSUB ${limited.sid} 3", after.getOrNull(subscribed + 1), "the remaining limit follows the SUB: $after")
 		}
+
+	@Test
+	fun `the subscriptions sent again go out before the PING whose PONG marks the new connection connected`() =
+		withFailover { client, wire, outage ->
+			val subscriptions = (1..3).map { client.subscribe("resub.ordered.$it", replayBuffer = 0, unsubscribeOnLastCollector = false) }
+			val connectionsBefore = wire.connections()
+
+			outage.end()
+
+			val lines = wire.firstConnectionAfter(connectionsBefore)
+			val ping = lines.indexOfFirst { it.text == "PING" }
+			assertTrue(ping >= 0, "PING on the new connection: $lines")
+			for (subscription in subscriptions) {
+				val subscribed = lines.indexOfFirst { it.isSubscribe(subscription.sid) }
+				assertTrue(subscribed in 0 until ping, "SUB for ${subscription.sid} ahead of the PING: $lines")
+			}
+		}
+
+	@Test
+	fun `nothing goes out ahead of CONNECT or of the subscriptions sent again on a new connection`() =
+		withFailover { client, wire, outage ->
+			repeat(200) { client.subscribe("resub.many.$it", replayBuffer = 0, unsubscribeOnLastCollector = false) }
+			val connectionsBefore = wire.connections()
+
+			outage.begin()
+			// Publishes all through the outage, so one is ready the moment the new connection can take it.
+			val publisher =
+				launch {
+					while (isActive) {
+						runCatching { client.publish("resub.noise", null) }
+						yield()
+					}
+				}
+			outage.end()
+			publisher.cancel()
+
+			val lines = wire.firstConnectionAfter(connectionsBefore).map { it.text }
+			assertTrue(lines.first().startsWith("CONNECT "), "CONNECT opens the new connection: ${lines.take(5)}")
+			val lastSubscribe = lines.indexOfLast { it.startsWith("SUB resub.many.") }
+			val firstPublish = lines.indexOfFirst { it.startsWith("PUB ") }
+			assertTrue(firstPublish == -1 || firstPublish > lastSubscribe, "first PUB at $firstPublish, last resent SUB at $lastSubscribe")
+		}
+
+	@Test
+	fun `a subscription made after a write failed is subscribed on the next connection`() =
+		withFailover(reconnectDebounce = 2.seconds) { client, wire, outage ->
+			val broken = wire.connections()
+			wire.failWritesOn.value = broken
+			// The first write that fails closes the writer, so a later send finds the connection closed.
+			withTimeout(5.seconds) {
+				while (runCatching { client.publish("resub.trigger", null) }.isSuccess) delay(20.milliseconds)
+			}
+
+			val subscription = client.subscribe("resub.after-write-failure", replayBuffer = 0, unsubscribeOnLastCollector = false)
+			val received = collect(subscription)
+
+			withTimeout(20.seconds) { wire.lines.first { lines -> lines.any { it.connection > broken && it.isSubscribe(subscription.sid) } } }
+			withTimeout(10.seconds) { client.connectionState.first { it.phase == ConnectionPhase.Connected } }
+			publishFrom(outage.serverInUse(), "resub.after-write-failure", "after")
+			assertEquals("after", withTimeoutOrNull(5.seconds) { received.receive() }, "message published after the reconnect")
+		}
+
+	@Test
+	fun `requests leave no record of their subscription on the connection`() =
+		withFailover { client, _, _ ->
+			val responder = client.subscribe("resub.echo", replayBuffer = 0, unsubscribeOnLastCollector = false)
+			launch { responder.messages.collect { client.publish(it.replyTo!!, it.data) } }
+
+			repeat(300) { client.request("resub.echo", "ping".encodeToByteArray()) }
+
+			val engine = (client as NatsClientImpl).connectionManager.current.value as ProtocolEngineImpl
+			assertTrue(engine.subscribed.size <= 1, "sids the connection still records after 300 requests: ${engine.subscribed.size}")
+		}
 }
 
 /**
@@ -123,11 +203,16 @@ internal class Outage(
 	suspend fun begin() {
 		if (stopped != null) return
 		wire.connectsAllowed.value = false
-		val port = client.serverInfo.value!!.port
-		val current = servers.first { it.uri.endsWith(":$port") }
+		val current = serverInUse()
 		stopped = current
 		current.closeAsync()
 		withTimeout(10.seconds) { client.connectionState.first { it.phase != ConnectionPhase.Connected } }
+	}
+
+	/** The server the client is connected to now. */
+	fun serverInUse(): RemoteNatsServer {
+		val port = client.serverInfo.value!!.port
+		return servers.first { it.uri.endsWith(":$port") }
 	}
 
 	/** Lets the client connect again, waits until it is connected to the server that still runs, and returns that server. */
@@ -147,28 +232,30 @@ internal class Outage(
 }
 
 /** Runs [block] with a client that knows two servers and records what it writes on each connection. */
-private fun withFailover(block: suspend CoroutineScope.(ApiNatsClient, WireLog, Outage) -> Unit) =
-	RemoteNatsHarness.runBlocking(enableJetStream = false) { first ->
-		RemoteNatsHarness.withServer(enableJetStream = false) { second ->
-			val clientScope = CoroutineScope(SupervisorJob() + Dispatchers.Default + CoroutineExceptionHandler { _, _ -> })
-			val wire = WireLog()
-			val client =
-				NatsClient {
-					servers = listOf(first.uri, second.uri)
-					reconnectDebounce = 500.milliseconds
-					connectTimeout = 5.seconds
-					transport = RecordingTransportFactory(wire)
-					scope = clientScope
-				}
-			try {
-				client.connect().getOrThrow()
-				// Collectors run in the client's scope, so they end with it.
-				clientScope.block(client, wire, Outage(client, listOf(first, second), wire))
-			} finally {
-				clientScope.cancel()
+private fun withFailover(
+	reconnectDebounce: Duration = 500.milliseconds,
+	block: suspend CoroutineScope.(ApiNatsClient, WireLog, Outage) -> Unit,
+) = RemoteNatsHarness.runBlocking(enableJetStream = false) { first ->
+	RemoteNatsHarness.withServer(enableJetStream = false) { second ->
+		val clientScope = CoroutineScope(SupervisorJob() + Dispatchers.Default + CoroutineExceptionHandler { _, _ -> })
+		val wire = WireLog()
+		val client =
+			NatsClient {
+				servers = listOf(first.uri, second.uri)
+				this.reconnectDebounce = reconnectDebounce
+				connectTimeout = 5.seconds
+				transport = RecordingTransportFactory(wire)
+				scope = clientScope
 			}
+		try {
+			client.connect().getOrThrow()
+			// Collectors run in the client's scope, so they end with it.
+			clientScope.block(client, wire, Outage(client, listOf(first, second), wire))
+		} finally {
+			clientScope.cancel()
 		}
 	}
+}
 
 private fun CoroutineScope.collect(subscription: Subscription): Channel<String> {
 	val received = Channel<String>(Channel.UNLIMITED)
@@ -203,7 +290,10 @@ internal class WireLog {
 	/** While false, a new connection waits before it opens its socket. */
 	val connectsAllowed = MutableStateFlow(true)
 
-	private val lines = MutableStateFlow<List<Line>>(emptyList())
+	/** While it names a connection, every write on that connection fails as if its socket broke. */
+	val failWritesOn = MutableStateFlow<Int?>(null)
+
+	val lines = MutableStateFlow<List<Line>>(emptyList())
 	private val opened = MutableStateFlow(0)
 
 	fun open(): Int {
@@ -222,6 +312,9 @@ internal class WireLog {
 	fun connections(): Int = opened.value
 
 	fun since(connection: Int): List<Line> = lines.value.filter { it.connection > connection }
+
+	/** The lines of the first connection opened after [connection]. */
+	fun firstConnectionAfter(connection: Int): List<Line> = lines.value.filter { it.connection == connection + 1 }
 
 	fun subscribes(sid: String): List<Line> = lines.value.filter { it.isSubscribe(sid) }
 }
@@ -254,6 +347,7 @@ private class RecordingTransport(
 	override suspend fun upgradeTLS(): Transport = RecordingTransport(inner.upgradeTLS(), wire, connection)
 
 	override suspend fun write(block: suspend (ByteWriteChannel) -> Unit) {
+		if (wire.failWritesOn.value == connection) throw IOException("the write side of connection $connection broke")
 		val buffer = ByteChannel(autoFlush = true)
 		block(buffer)
 		buffer.flush()
