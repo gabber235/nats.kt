@@ -81,7 +81,8 @@ internal class SubscriptionImpl(
 	private var closed = false
 
 	@Volatile
-	private var remainingDeliveries: Int? = null
+	override var remainingDeliveries: Int? = null
+		private set
 
 	/** Why the subscription stopped on its own, which ends [messages] with this error. */
 	@InternalNatsApi

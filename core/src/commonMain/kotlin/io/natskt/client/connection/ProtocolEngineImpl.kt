@@ -37,12 +37,15 @@ import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.channels.ClosedSendChannelException
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.selects.select
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.concurrent.Volatile
 import kotlin.coroutines.resume
@@ -83,6 +86,12 @@ internal class ProtocolEngineImpl(
 	private var pingHeartbeatJob: Job? = null
 
 	private var rttMeasureStart: Instant? = null
+
+	/** Orders SUBs on this connection, so each subscription is subscribed on it exactly once. */
+	private val subscribing = Mutex()
+
+	/** The sids this connection sent a SUB for. Guarded by [subscribing]. */
+	private val subscribed = HashSet<String>()
 
 	@Volatile
 	private var outstandingPings: Int = 0
@@ -166,9 +175,48 @@ internal class ProtocolEngineImpl(
 	}
 
 	override suspend fun send(op: ClientOperation) {
-		writerCommands?.send(OutboundCommand.Op(op))
-			?: throw ConnectionClosedException("cannot send with no connection open")
+		if (op is ClientOperation.SubOp) {
+			// A subscription registered while this connection opened was already subscribed by resubscribe.
+			subscribing.withLock {
+				if (op.sid in subscribed) return
+				write(op)
+				subscribed += op.sid
+			}
+		} else {
+			write(op)
+		}
 	}
+
+	private suspend fun write(op: ClientOperation) {
+		val commands = writerCommands ?: throw ConnectionClosedException("cannot send with no connection open")
+		try {
+			commands.send(OutboundCommand.Op(op))
+		} catch (e: ClosedSendChannelException) {
+			throw ConnectionClosedException("the connection closed", e)
+		}
+	}
+
+	/**
+	 * Subscribes every registered subscription on this connection, with the limit of one that
+	 * unsubscribes after a number of messages. The server forgets a client's subscriptions when its
+	 * connection ends, so without this every subscription would stall silently after a reconnect.
+	 * Runs right after CONNECT, ahead of the PING whose PONG marks the connection as connected, as the
+	 * Go and Java clients resend their subscriptions before they report a reconnect. A subscription
+	 * whose own SUB already went out on this connection is skipped, and one that unsubscribed is no
+	 * longer registered.
+	 */
+	private suspend fun resubscribe() =
+		subscribing.withLock {
+			for ((sid, subscription) in subscriptions) {
+				if (sid in subscribed) continue
+				val remaining = subscription.remainingDeliveries
+				// The subscription is ending; the server would deliver nothing more to it.
+				if (remaining == 0) continue
+				write(ClientOperation.SubOp(subject = subscription.subject.raw, queueGroup = subscription.queueGroup, sid = sid))
+				if (remaining != null) write(ClientOperation.UnSubOp(sid, remaining))
+				subscribed += sid
+			}
+		}
 
 	override suspend fun start() {
 		state.mutate { phase = ConnectionPhase.Connecting }
@@ -247,6 +295,7 @@ internal class ProtocolEngineImpl(
 
 		runCatching {
 			send(connect)
+			resubscribe()
 			flushWriter()
 		}.onFailure {
 			logger.error(it) { "failed to send CONNECT to ${address.url}" }

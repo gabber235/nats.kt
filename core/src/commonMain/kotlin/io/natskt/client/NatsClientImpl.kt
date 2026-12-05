@@ -340,6 +340,12 @@ internal class NatsClientImpl(
 						queueGroup = queueGroup,
 					),
 				)
+			} catch (e: ConnectionClosedException) {
+				// Between connections the next connection subscribes every registered subscription, so
+				// this one starts and is subscribed once the client reconnects.
+				if (!isClosed) return@OnSubscriptionStart
+				_subscriptions.remove(sid)
+				throw e
 			} catch (e: Throwable) {
 				// The SUB never went out, so the subscription never started and nothing will stop it.
 				_subscriptions.remove(sid)

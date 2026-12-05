@@ -3,14 +3,12 @@ package io.natskt.integration
 import harness.RemoteNatsHarness
 import harness.runBlocking
 import io.natskt.NatsClient
-import io.natskt.api.ConnectionPhase
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -18,12 +16,13 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 
 /**
- * A caller that retries an eager subscribe while the server is away, as a JetStream reply inbox
- * renewal does every second, must not leave a subscription behind for each attempt.
+ * Between connections a subscribe is registered and subscribed once the client reconnects. On a
+ * client that closed for good no connection follows, so an eager subscribe fails, and a caller that
+ * retries it must not leave a subscription behind for each attempt.
  */
-class SubscribeDuringOutageTest {
+class SubscribeOnClosedClientTest {
 	@Test
-	fun `eager subscribes that fail during an outage leave no subscription behind`() =
+	fun `eager subscribes on a closed client fail and leave no subscription behind`() =
 		RemoteNatsHarness.runBlocking { server ->
 			val clientScope = CoroutineScope(SupervisorJob() + Dispatchers.Default + CoroutineExceptionHandler { _, _ -> })
 			val client =
@@ -36,8 +35,8 @@ class SubscribeDuringOutageTest {
 				client.connect().getOrThrow()
 				val before = client.subscriptions.keys.toSet()
 
-				server.closeAsync()
-				withTimeout(10.seconds) { client.connectionState.first { it.phase != ConnectionPhase.Connected } }
+				// The client runs in a scope it does not own, so its coroutines keep running after this.
+				client.disconnect()
 
 				var failed = 0
 				repeat(ATTEMPTS) {
@@ -46,7 +45,7 @@ class SubscribeDuringOutageTest {
 					delay(100.milliseconds)
 				}
 
-				assertEquals(ATTEMPTS, failed, "every subscribe during the outage fails")
+				assertEquals(ATTEMPTS, failed, "every subscribe on the closed client fails")
 				assertEquals(emptySet(), client.subscriptions.keys - before, "subscriptions left by failed subscribes")
 			} finally {
 				clientScope.cancel()
