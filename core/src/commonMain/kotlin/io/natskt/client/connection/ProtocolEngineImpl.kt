@@ -80,6 +80,9 @@ internal class ProtocolEngineImpl(
 	override val closed = CompletableDeferred<CloseReason>()
 
 	private var transport: Transport? = null
+
+	/** Set under [subscribing] once the connection opened, and read without it for publishes. */
+	@Volatile
 	private var writerCommands: Channel<OutboundCommand>? = null
 	private var writerJob: Job? = null
 	private var pingHeartbeatJob: Job? = null

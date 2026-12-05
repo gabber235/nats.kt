@@ -167,7 +167,7 @@ internal class SubscriptionImpl(
 	 * Stops the subscription because it can no longer deliver every message, or never started: the
 	 * server side subscription ends and each collector receives [error] after every message held for it.
 	 */
-	override fun fail(error: Throwable) {
+	private fun fail(error: Throwable) {
 		logger.warn { "Stopping subscription $sid on ${subject.raw}: ${error.message}" }
 		failure.value = error
 		closed = true
@@ -177,6 +177,19 @@ internal class SubscriptionImpl(
 		scope.launch { ensureStopped() }
 		// Waits for room behind the held messages; emit adds nothing after the failure.
 		scope.launch { bus.emit(null) }
+	}
+
+	override suspend fun end(error: Throwable) {
+		if (failure.value != null) return
+		logger.debug { "Ending subscription $sid on ${subject.raw}: ${error.message}" }
+		failure.value = error
+		closed = true
+		interestWatchJob?.cancel()
+		cancelStopIfAny()
+		runCatching { ensureStopped() }
+			.onFailure { logger.debug(it) { "failed to stop subscription $sid" } }
+		// A slow collector holds the buffer full; the end marker then waits for room behind its messages.
+		if (!bus.tryEmit(null)) scope.launch { bus.emit(null) }
 	}
 
 	private suspend fun ensureStarted() =

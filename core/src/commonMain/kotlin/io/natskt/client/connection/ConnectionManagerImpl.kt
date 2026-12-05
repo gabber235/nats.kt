@@ -17,6 +17,8 @@ import io.natskt.internal.PendingRequest
 import io.natskt.internal.ServerOperation
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -24,6 +26,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlin.concurrent.Volatile
 import kotlin.time.Clock
 import kotlin.time.Duration
@@ -71,6 +74,7 @@ internal class ConnectionManagerImpl(
 		stoppedReconnecting = false
 		reconnectJob =
 			config.scope.launch {
+				var ranOut = false
 				try {
 					while (config.maxReconnects == null || failureCount < config.maxReconnects) {
 						val address = selectAddress()
@@ -139,8 +143,10 @@ internal class ConnectionManagerImpl(
 						delay(config.reconnectDebounceMs)
 					}
 					logger.debug { "maxReconnects exceeded" }
+					ranOut = true
 				} finally {
-					stopReconnecting()
+					// The client may cancel its own scope right after stop, so the sweep finishes first.
+					withContext(NonCancellable) { stopReconnecting(ranOut) }
 				}
 			}
 	}
@@ -149,17 +155,23 @@ internal class ConnectionManagerImpl(
 	 * Ends every registered subscription once no connection follows, because the reconnects ran out
 	 * or the client closed; otherwise they, and any subscription registered during the last outage,
 	 * would report themselves active while nothing reaches them. [stoppedReconnecting] is set first,
-	 * so a subscription registered meanwhile either is in this sweep or sees the client closed.
+	 * so a subscription registered meanwhile either is in this sweep or sees the client closed. The
+	 * last failure is the cause only when the reconnects [ranOut]; after a close it may be an outage
+	 * the client already recovered from.
 	 */
-	private fun stopReconnecting() {
+	private suspend fun stopReconnecting(ranOut: Boolean) {
 		stoppedReconnecting = true
-		val cause = (lastCloseReason as? CloseReason.IoError)?.cause
+		val cause = if (ranOut) (lastCloseReason as? CloseReason.IoError)?.cause else null
 		val error = ConnectionClosedException("the client stopped reconnecting", cause)
-		for (subscription in subscriptions.values) subscription.fail(error)
+		for ((sid, subscription) in subscriptions) {
+			subscription.end(error)
+			subscriptions.remove(sid)
+		}
 	}
 
 	suspend fun stop() {
-		reconnectJob?.cancel() ?: logger.warn { "closing connection pool, but no manager job is active" }
+		// Waits for the sweep that ends every subscription, which must finish before the client closes its scope.
+		reconnectJob?.cancelAndJoin() ?: logger.warn { "closing connection pool, but no manager job is active" }
 		current.value.close()
 	}
 

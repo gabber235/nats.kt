@@ -1,3 +1,5 @@
+@file:OptIn(InternalNatsApi::class)
+
 package io.natskt.integration
 
 import harness.RemoteNatsHarness
@@ -5,10 +7,12 @@ import harness.runBlocking
 import io.natskt.NatsClient
 import io.natskt.api.ConnectionClosedException
 import io.natskt.api.ConnectionPhase
+import io.natskt.api.internal.InternalNatsApi
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -87,6 +91,32 @@ class SubscribeOnClosedClientTest {
 			} finally {
 				clientScope.cancel()
 			}
+		}
+
+	@Test
+	fun `a collector ends when a client that owns its scope disconnects during an outage`() =
+		RemoteNatsHarness.runBlocking { server ->
+			// No scope given, so the client owns its scope and cancels it on disconnect.
+			val client =
+				NatsClient {
+					this.server = server.uri
+					connectTimeout = 2.seconds
+					reconnectDebounce = 1.seconds
+				}
+			client.connect().getOrThrow()
+			val subscription = client.subscribe("outage.owned", replayBuffer = 0, unsubscribeOnLastCollector = false)
+			// The collector runs in the test's scope, which the client's cancelled scope does not end.
+			val collector = async { runCatching { subscription.messages.collect { } } }
+			withTimeout(5.seconds) { subscription.collectors.first { it > 0 } }
+
+			server.closeAsync()
+			// A reconnect attempt failed, so the client waits between attempts with no socket to close.
+			withTimeout(10.seconds) { client.connectionState.first { it.phase == ConnectionPhase.Failed } }
+			client.disconnect()
+
+			val outcome = withTimeoutOrNull(10.seconds) { collector.await() }
+			assertNotNull(outcome, "the collector ends once the client disconnected")
+			assertIs<ConnectionClosedException>(outcome.exceptionOrNull(), "why the collector ended")
 		}
 }
 

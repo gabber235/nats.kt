@@ -14,8 +14,10 @@ interface InternalSubscriptionHandler : Subscription {
 	val remainingDeliveries: Int?
 
 	/**
-	 * Stops the subscription because nothing more can reach it, such as when the client stops
-	 * reconnecting: each collector receives [error] after every message held for it.
+	 * Ends the subscription because nothing more can reach it, such as when the client stops
+	 * reconnecting: it stops on the server side and each collector receives [error] after every
+	 * message held for it. Does its work before it returns, so it holds even when the
+	 * subscription's scope is cancelled right after.
 	 */
-	fun fail(error: Throwable)
+	suspend fun end(error: Throwable)
 }

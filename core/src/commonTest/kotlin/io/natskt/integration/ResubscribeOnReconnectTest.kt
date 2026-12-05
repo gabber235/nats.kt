@@ -9,6 +9,7 @@ import io.ktor.utils.io.ByteWriteChannel
 import io.ktor.utils.io.readBuffer
 import io.ktor.utils.io.writeFully
 import io.natskt.NatsClient
+import io.natskt.api.ConnectionClosedException
 import io.natskt.api.ConnectionPhase
 import io.natskt.api.Subscription
 import io.natskt.client.NatsClientImpl
@@ -39,6 +40,8 @@ import kotlinx.io.readByteArray
 import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
@@ -199,6 +202,28 @@ class ResubscribeOnReconnectTest {
 
 			assertEquals(sent, delivered, "messages the subscription received after the reconnect")
 			assertTrue(brokenEngine.readLoop?.isCompleted == true, "the read loop of the connection whose write failed ended")
+		}
+
+	@Test
+	fun `closing a client after it recovered from a failure does not report that failure`() =
+		withFailover { client, wire, _ ->
+			val subscription = client.subscribe("resub.recovered", replayBuffer = 0, unsubscribeOnLastCollector = false)
+			val broken = wire.connections()
+			wire.failWritesOn.value = broken
+			withTimeout(5.seconds) {
+				while (runCatching { client.publish("resub.trigger", null) }.isSuccess) delay(20.milliseconds)
+			}
+			withTimeout(20.seconds) {
+				client.connectionState.first { it.phase == ConnectionPhase.Connected && wire.connections() > broken }
+			}
+
+			client.disconnect()
+
+			val outcome = withTimeoutOrNull(10.seconds) { runCatching { subscription.messages.collect { } } }
+			assertNotNull(outcome, "the subscription ends once the client disconnected")
+			val error = assertIs<ConnectionClosedException>(outcome.exceptionOrNull(), "why the subscription ended")
+			val causes = generateSequence(error.cause) { it.cause }.toList()
+			assertTrue(causes.none { it is IOException }, "a disconnect after the client recovered reports the failure it recovered from: $causes")
 		}
 
 	@Test
