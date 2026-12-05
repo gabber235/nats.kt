@@ -81,7 +81,8 @@ internal class SubscriptionImpl(
 	private var closed = false
 
 	@Volatile
-	private var remainingDeliveries: Int? = null
+	override var remainingDeliveries: Int? = null
+		private set
 
 	/** Why the subscription stopped on its own, which ends [messages] with this error. */
 	@InternalNatsApi
@@ -176,6 +177,19 @@ internal class SubscriptionImpl(
 		scope.launch { ensureStopped() }
 		// Waits for room behind the held messages; emit adds nothing after the failure.
 		scope.launch { bus.emit(null) }
+	}
+
+	override suspend fun end(error: Throwable) {
+		if (failure.value != null) return
+		logger.debug { "Ending subscription $sid on ${subject.raw}: ${error.message}" }
+		failure.value = error
+		closed = true
+		interestWatchJob?.cancel()
+		cancelStopIfAny()
+		runCatching { ensureStopped() }
+			.onFailure { logger.debug(it) { "failed to stop subscription $sid" } }
+		// A slow collector holds the buffer full; the end marker then waits for room behind its messages.
+		if (!bus.tryEmit(null)) scope.launch { bus.emit(null) }
 	}
 
 	private suspend fun ensureStarted() =

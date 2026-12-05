@@ -4,6 +4,7 @@ import io.github.oshai.kotlinlogging.KotlinLogging
 import io.ktor.http.Url
 import io.ktor.util.collections.ConcurrentMap
 import io.natskt.api.CloseReason
+import io.natskt.api.ConnectionClosedException
 import io.natskt.api.ConnectionState
 import io.natskt.api.NatsClientException
 import io.natskt.api.internal.ProtocolEngine
@@ -16,6 +17,8 @@ import io.natskt.internal.PendingRequest
 import io.natskt.internal.ServerOperation
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -23,6 +26,8 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import kotlin.concurrent.Volatile
 import kotlin.time.Clock
 import kotlin.time.Duration
 
@@ -53,6 +58,11 @@ internal class ConnectionManagerImpl(
 	internal var lastCloseReason: CloseReason? = null
 		private set
 
+	/** Whether the reconnect loop ended, so no connection follows. */
+	@Volatile
+	internal var stoppedReconnecting = false
+		private set
+
 	private val parser =
 		OperationSerializerImpl(
 			maxControlLineBytes = config.maxControlLineBytes,
@@ -61,80 +71,107 @@ internal class ConnectionManagerImpl(
 
 	fun start() {
 		lastCloseReason = null
+		stoppedReconnecting = false
 		reconnectJob =
 			config.scope.launch {
-				while (config.maxReconnects == null || failureCount < config.maxReconnects) {
-					val address = selectAddress()
-					current.emit(
-						ProtocolEngineImpl(
-							transportFactory = config.transportFactory,
-							address = address,
-							parser = parser,
-							subscriptions = subscriptions,
-							pendingRequests = pendingRequests,
-							serverInfo = serverInfo,
-							credentials = config.credentials,
-							name = config.name,
-							tlsRequired = config.tlsRequired,
-							tlsConfig = config.tlsConfig,
-							socketKeepAlive = config.socketKeepAlive,
-							pingInterval = config.pingInterval,
-							maxPingsOut = config.maxPingsOut,
-							noResponders = config.noResponders,
-							echo = config.echo,
-							supportUtf8Subjects = config.supportUtf8Subjects,
-							operationBufferCapacity = config.operationBufferCapacity,
-							writeBufferLimitBytes = config.writeBufferLimitBytes,
-							scope = config.scope,
-						),
-					)
+				var ranOut = false
+				try {
+					while (config.maxReconnects == null || failureCount < config.maxReconnects) {
+						val address = selectAddress()
+						current.emit(
+							ProtocolEngineImpl(
+								transportFactory = config.transportFactory,
+								address = address,
+								parser = parser,
+								subscriptions = subscriptions,
+								pendingRequests = pendingRequests,
+								serverInfo = serverInfo,
+								credentials = config.credentials,
+								name = config.name,
+								tlsRequired = config.tlsRequired,
+								tlsConfig = config.tlsConfig,
+								socketKeepAlive = config.socketKeepAlive,
+								pingInterval = config.pingInterval,
+								maxPingsOut = config.maxPingsOut,
+								noResponders = config.noResponders,
+								echo = config.echo,
+								supportUtf8Subjects = config.supportUtf8Subjects,
+								operationBufferCapacity = config.operationBufferCapacity,
+								writeBufferLimitBytes = config.writeBufferLimitBytes,
+								scope = config.scope,
+							),
+						)
 
-					val eventJob =
-						config.scope
-							.launch {
-								serverInfo.collect {
-									when (it) {
-										is ServerOperation.InfoOp -> {
-											val newServers =
-												it.connectUrls
-													?.map { url ->
-														NatsServerAddress(Url(url))
-													}.orEmpty()
+						val eventJob =
+							config.scope
+								.launch {
+									serverInfo.collect {
+										when (it) {
+											is ServerOperation.InfoOp -> {
+												val newServers =
+													it.connectUrls
+														?.map { url ->
+															NatsServerAddress(Url(url))
+														}.orEmpty()
 
-											if (newServers.isNotEmpty()) {
-												allServers.clear()
-												allServers.add(address)
-												allServers.addAll(newServers)
-											} else if (allServers.isEmpty()) {
-												allServers.add(address)
+												if (newServers.isNotEmpty()) {
+													allServers.clear()
+													allServers.add(address)
+													allServers.addAll(newServers)
+												} else if (allServers.isEmpty()) {
+													allServers.add(address)
+												}
+												if (it.ldm == true) {
+													markLameDuck(address)
+												}
 											}
-											if (it.ldm == true) {
-												markLameDuck(address)
-											}
+											else -> { }
 										}
-										else -> { }
 									}
 								}
-							}
 
-					current.value.start()
+						current.value.start()
 
-					val closed = current.value.closed.await()
-					lastCloseReason = closed
-					logger.debug { "closed. reason: $closed" }
-					eventJob.cancel()
-					when (closed) {
-						is CloseReason.IoError, CloseReason.HandshakeRejected -> failureCount++
-						else -> failureCount = 0
+						val closed = current.value.closed.await()
+						lastCloseReason = closed
+						logger.debug { "closed. reason: $closed" }
+						eventJob.cancel()
+						when (closed) {
+							is CloseReason.IoError, CloseReason.HandshakeRejected -> failureCount++
+							else -> failureCount = 0
+						}
+						delay(config.reconnectDebounceMs)
 					}
-					delay(config.reconnectDebounceMs)
+					logger.debug { "maxReconnects exceeded" }
+					ranOut = true
+				} finally {
+					// The client may cancel its own scope right after stop, so the sweep finishes first.
+					withContext(NonCancellable) { stopReconnecting(ranOut) }
 				}
-				logger.debug { "maxReconnects exceeded" }
 			}
 	}
 
+	/**
+	 * Ends every registered subscription once no connection follows, because the reconnects ran out
+	 * or the client closed; otherwise they, and any subscription registered during the last outage,
+	 * would report themselves active while nothing reaches them. [stoppedReconnecting] is set first,
+	 * so a subscription registered meanwhile either is in this sweep or sees the client closed. The
+	 * last failure is the cause only when the reconnects [ranOut]; after a close it may be an outage
+	 * the client already recovered from.
+	 */
+	private suspend fun stopReconnecting(ranOut: Boolean) {
+		stoppedReconnecting = true
+		val cause = if (ranOut) (lastCloseReason as? CloseReason.IoError)?.cause else null
+		val error = ConnectionClosedException("the client stopped reconnecting", cause)
+		for ((sid, subscription) in subscriptions) {
+			subscription.end(error)
+			subscriptions.remove(sid)
+		}
+	}
+
 	suspend fun stop() {
-		reconnectJob?.cancel() ?: logger.warn { "closing connection pool, but no manager job is active" }
+		// Waits for the sweep that ends every subscription, which must finish before the client closes its scope.
+		reconnectJob?.cancelAndJoin() ?: logger.warn { "closing connection pool, but no manager job is active" }
 		current.value.close()
 	}
 
