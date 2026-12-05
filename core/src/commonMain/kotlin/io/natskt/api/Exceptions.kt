@@ -23,3 +23,13 @@ public class ProtocolException(
 public class StaleConnectionException(
 	public val outstandingPings: Int,
 ) : NatsClientException("server stopped responding to pings ($outstandingPings outstanding)")
+
+/**
+ * Ends a subscription's messages when its collector fell so far behind that the subscription's
+ * buffer of [capacity] messages filled up. Messages the server sent after that point are lost, so
+ * the subscription stops instead of skipping them; subscribe again to continue.
+ */
+public class SlowConsumerException(
+	public val subject: String,
+	public val capacity: Int,
+) : NatsClientException("subscription on $subject fell more than $capacity messages behind and stopped")

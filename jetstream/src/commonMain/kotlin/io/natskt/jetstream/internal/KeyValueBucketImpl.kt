@@ -26,6 +26,7 @@ import io.natskt.jetstream.api.kv.KeyValueEntry
 import io.natskt.jetstream.api.kv.KeyValueOperation
 import io.natskt.jetstream.api.kv.KeyValuePurgeOptions
 import io.natskt.jetstream.api.kv.KeyValueWatchConfig
+import io.natskt.jetstream.api.kv.KeyValueWatchEvent
 import io.natskt.jetstream.api.kv.KeyValueWatchOption
 import io.natskt.jetstream.client.KV_OPERATION_HEADER
 import io.natskt.jetstream.client.MARKER_REASON_HEADER
@@ -188,22 +189,37 @@ internal class KeyValueBucketImpl(
 	override suspend fun watch(
 		keys: List<String>,
 		config: KeyValueWatchConfig,
-	): Flow<KeyValueEntry> {
+	): Flow<KeyValueEntry> = watchEvents(keys, config).mapNotNull { (it as? KeyValueWatchEvent.Update)?.entry }
+
+	override suspend fun watchEvents(
+		key: String,
+		config: KeyValueWatchConfig,
+	): Flow<KeyValueWatchEvent> = watchEvents(listOf(key), config)
+
+	override suspend fun watchEvents(
+		keys: List<String>,
+		config: KeyValueWatchConfig,
+	): Flow<KeyValueWatchEvent> {
 		val (deliverPolicy, optStart) = config.deliverPolicyAndStart()
 		val headersOnly = KeyValueWatchOption.MetaOnly in config.options
 		val ignoreDelete = KeyValueWatchOption.IgnoreDelete in config.options
 
-		val flow =
+		val events =
 			watchFiltered(
 				filters = keys.ifEmpty { listOf(">") },
 				headersOnly = headersOnly,
 				deliverPolicy = deliverPolicy,
 				optStartSequence = optStart,
-			).mapNotNull { it?.toKeyValueEntry(name) }
+			).map { msg ->
+				if (msg == null) KeyValueWatchEvent.CaughtUp else KeyValueWatchEvent.Update(msg.toKeyValueEntry(name))
+			}
 		return if (ignoreDelete) {
-			flow.filter { it.operation != KeyValueOperation.Delete && it.operation != KeyValueOperation.Purge }
+			events.filter {
+				val operation = (it as? KeyValueWatchEvent.Update)?.entry?.operation
+				operation != KeyValueOperation.Delete && operation != KeyValueOperation.Purge
+			}
 		} else {
-			flow
+			events
 		}
 	}
 
@@ -288,6 +304,12 @@ internal class KeyValueBucketImpl(
 		return policy to null
 	}
 
+	/**
+	 * Streams the bucket's messages for [filters] through an ephemeral push consumer. A single
+	 * `null` marks the end of the initial snapshot: it follows the last message that matched when
+	 * the consumer was created, and comes first when nothing matched or the policy is
+	 * [DeliverPolicy.New].
+	 */
 	private suspend fun watchFiltered(
 		filters: List<String>,
 		headersOnly: Boolean = false,
@@ -351,20 +373,21 @@ internal class KeyValueBucketImpl(
 
 		consumer.info.value = consumerInfo
 
-		val updatesOnly = deliverPolicy == DeliverPolicy.New
-		val initPending: ULong = consumerInfo.numPending.toULong()
-		val emptySnapshot = !updatesOnly && initPending == 0uL
+		// An updates only consumer has nothing to replay, so its snapshot is empty by definition.
+		val initPending: ULong = if (deliverPolicy == DeliverPolicy.New) 0uL else consumerInfo.numPending.toULong()
+		val emptySnapshot = initPending == 0uL
 
 		return flow {
 			try {
 				if (emptySnapshot) {
-					// Server reported zero pending on consumer creation — synthesize the snapshot-done
-					// marker so bounded callers like keys()/history() complete without waiting for traffic.
+					// Nothing to replay: synthesize the snapshot done marker so bounded callers like
+					// keys() and history() complete, and watchers learn they caught up, without waiting
+					// for traffic.
 					emit(null)
 				}
 
 				var received: ULong = 0u
-				var snapshotDone = updatesOnly || emptySnapshot
+				var snapshotDone = emptySnapshot
 
 				consumer.messages.collect { msg ->
 					emit(msg)
