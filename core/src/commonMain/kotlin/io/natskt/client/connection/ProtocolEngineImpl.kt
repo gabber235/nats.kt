@@ -84,6 +84,10 @@ internal class ProtocolEngineImpl(
 	private var writerJob: Job? = null
 	private var pingHeartbeatJob: Job? = null
 
+	/** Reads what the server sends on this connection; internal so tests can see that it ended. */
+	internal var readLoop: Job? = null
+		private set
+
 	private var rttMeasureStart: Instant? = null
 
 	/**
@@ -342,99 +346,103 @@ internal class ProtocolEngineImpl(
 		startPingHeartbeat()
 		val initialPong = CompletableDeferred<Unit>()
 
-		scope.launch {
-			try {
-				var out: ParsedOutput?
+		readLoop =
+			scope.launch {
+				try {
+					var out: ParsedOutput?
 
-				while (!transport!!.incoming.isClosedForRead) {
-					out = parser.parse(transport!!.incoming)
+					while (!transport!!.incoming.isClosedForRead) {
+						out = parser.parse(transport!!.incoming)
+						// Once this connection closed the next one may already hold every subscription, so
+						// nothing read after that is delivered; exactly one connection delivers at a time.
+						if (closed.isCompleted) break
 
-					if (out is MessageInternal) {
-						val pending = pendingRequests.remove(out.sid)
-						if (pending != null) {
-							if (pending.continuation.isActive) {
-								pending.continuation.resume(out)
+						if (out is MessageInternal) {
+							val pending = pendingRequests.remove(out.sid)
+							if (pending != null) {
+								if (pending.continuation.isActive) {
+									pending.continuation.resume(out)
+								}
+								continue
 							}
+
+							subscriptions[out.sid]?.emit(out)
 							continue
 						}
 
-						subscriptions[out.sid]?.emit(out)
-						continue
-					}
+						if (out !is ServerOperation) {
+							when (out) {
+								Operation.Pong -> {
+									state.value =
+										state.value.copy(
+											lastPongAt = Clock.System.now().toEpochMilliseconds(),
+											rtt =
+												rttMeasureStart
+													?.let { Clock.System.now() - it }
+													?.inWholeMicroseconds
+													?.toDouble()
+													?.let { it / 1000 },
+										)
+									rttMeasureStart = null
+									initialPong.complete(Unit)
+									outstandingPings = (outstandingPings - 1).coerceAtLeast(0)
+								}
 
-					if (out !is ServerOperation) {
-						when (out) {
-							Operation.Pong -> {
-								state.value =
-									state.value.copy(
-										lastPongAt = Clock.System.now().toEpochMilliseconds(),
-										rtt =
-											rttMeasureStart
-												?.let { Clock.System.now() - it }
-												?.inWholeMicroseconds
-												?.toDouble()
-												?.let { it / 1000 },
-									)
-								rttMeasureStart = null
-								initialPong.complete(Unit)
-								outstandingPings = (outstandingPings - 1).coerceAtLeast(0)
-							}
+								Operation.Ping -> {
+									send(Operation.Pong)
+									state.value =
+										state.value.copy(
+											lastPingAt = Clock.System.now().toEpochMilliseconds(),
+										)
+								}
 
-							Operation.Ping -> {
-								send(Operation.Pong)
-								state.value =
-									state.value.copy(
-										lastPingAt = Clock.System.now().toEpochMilliseconds(),
-									)
-							}
+								is Operation.Err -> {
+									val message = out.message
+									logger.error { "received a protocol error response: $message" }
+									if (message != null) {
+										state.mutate { lastError = message }
+									}
+								}
 
-							is Operation.Err -> {
-								val message = out.message
-								logger.error { "received a protocol error response: $message" }
-								if (message != null) {
-									state.mutate { lastError = message }
+								Operation.Ok -> {}
+								Operation.Empty -> {
+									runCatching { stopWriter() }
+									transport?.close()
+									closed.complete(CloseReason.ServerInitiatedClose)
+								}
+
+								else -> {
+									logger.error { "idk: $out" }
 								}
 							}
 
-							Operation.Ok -> {}
-							Operation.Empty -> {
-								runCatching { stopWriter() }
-								transport?.close()
-								closed.complete(CloseReason.ServerInitiatedClose)
-							}
-
-							else -> {
-								logger.error { "idk: $out" }
-							}
+							continue
 						}
 
-						continue
-					}
-
-					if (out is ServerOperation.InfoOp) {
-						serverInfo.emit(out)
-						if (out.ldm == true) {
-							enterLameDuckMode()
-							break
+						if (out is ServerOperation.InfoOp) {
+							serverInfo.emit(out)
+							if (out.ldm == true) {
+								enterLameDuckMode()
+								break
+							}
 						}
 					}
-				}
-			} catch (_: CancellationException) {
-			} catch (t: Throwable) {
-				logger.error(t) { "read loop terminated by exception: ${t.message}" }
-				if (!closed.isCompleted) {
-					state.mutate { phase = ConnectionPhase.Failed }
-					closed.complete(CloseReason.IoError(t))
-				}
-			} finally {
-				runCatching { stopWriter() }
-				runCatching { transport?.close() }
-				if (!closed.isCompleted) {
-					state.mutate { phase = ConnectionPhase.Closed }
-					closed.complete(CloseReason.ServerInitiatedClose)
+				} catch (_: CancellationException) {
+				} catch (t: Throwable) {
+					logger.error(t) { "read loop terminated by exception: ${t.message}" }
+					if (!closed.isCompleted) {
+						state.mutate { phase = ConnectionPhase.Failed }
+						closed.complete(CloseReason.IoError(t))
+					}
+				} finally {
+					runCatching { stopWriter() }
+					runCatching { transport?.close() }
+					if (!closed.isCompleted) {
+						state.mutate { phase = ConnectionPhase.Closed }
+						closed.complete(CloseReason.ServerInitiatedClose)
+					}
 				}
 			}
-		}
 
 		runCatching {
 			rttMeasureStart = Clock.System.now()
@@ -559,6 +567,11 @@ internal class ProtocolEngineImpl(
 					commands.close()
 				} catch (t: Throwable) {
 					commands.close(t)
+					// Close the socket before reporting the failure, which opens the next connection: it
+					// ends this connection's read loop, and the server drops the subscriptions on it, so
+					// they do not deliver alongside the next connection that subscribes them again.
+					runCatching { transport.close() }
+						.onFailure { logger.debug(it) { "failed to close the transport after a write failed" } }
 					if (!closed.isCompleted) {
 						closed.complete(CloseReason.IoError(t))
 					}

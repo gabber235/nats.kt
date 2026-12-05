@@ -176,6 +176,32 @@ class ResubscribeOnReconnectTest {
 		}
 
 	@Test
+	fun `a subscription receives each message once after a write failed and the client reconnected`() =
+		withFailover { client, wire, outage ->
+			val subscription = client.subscribe("resub.once", replayBuffer = 0, unsubscribeOnLastCollector = false)
+			val received = collect(subscription)
+			val broken = wire.connections()
+			val brokenEngine = (client as NatsClientImpl).connectionManager.current.value as ProtocolEngineImpl
+
+			wire.failWritesOn.value = broken
+			withTimeout(5.seconds) {
+				while (runCatching { client.publish("resub.trigger", null) }.isSuccess) delay(20.milliseconds)
+			}
+			withTimeout(20.seconds) {
+				client.connectionState.first { it.phase == ConnectionPhase.Connected && wire.connections() > broken }
+			}
+
+			// Each message goes to both servers, so a connection left open on either delivers a second copy.
+			val sent = (1..5).map { "once$it" }
+			for (message in sent) outage.servers.forEach { publishFrom(it, "resub.once", message) }
+			val delivered = mutableListOf<String>()
+			while (true) delivered += withTimeoutOrNull(1.seconds) { received.receive() } ?: break
+
+			assertEquals(sent, delivered, "messages the subscription received after the reconnect")
+			assertTrue(brokenEngine.readLoop?.isCompleted == true, "the read loop of the connection whose write failed ended")
+		}
+
+	@Test
 	fun `requests leave no record of their subscription on the connection`() =
 		withFailover { client, _, _ ->
 			val responder = client.subscribe("resub.echo", replayBuffer = 0, unsubscribeOnLastCollector = false)
@@ -194,7 +220,7 @@ class ResubscribeOnReconnectTest {
  */
 internal class Outage(
 	private val client: ApiNatsClient,
-	private val servers: List<RemoteNatsServer>,
+	val servers: List<RemoteNatsServer>,
 	private val wire: WireLog,
 ) {
 	private var stopped: RemoteNatsServer? = null
