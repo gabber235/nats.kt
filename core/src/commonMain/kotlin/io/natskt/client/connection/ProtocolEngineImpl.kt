@@ -33,12 +33,16 @@ import io.natskt.nkeys.NKeys
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -75,6 +79,7 @@ internal class ProtocolEngineImpl(
 	private val operationBufferCapacity: Int,
 	private val writeBufferLimitBytes: Int,
 	private val scope: CoroutineScope,
+	private val clock: Clock = Clock.System,
 ) : ProtocolEngine {
 	override val state = MutableStateFlow(ConnectionState.Uninitialised)
 	override val closed = CompletableDeferred<CloseReason>()
@@ -91,7 +96,16 @@ internal class ProtocolEngineImpl(
 	internal var readLoop: Job? = null
 		private set
 
-	private var rttMeasureStart: Instant? = null
+	// Only the writer assigns numbers, in wire order. Only the reader advances the reply count.
+	// A cancelled caller stops observing it without leaving a waiter or shifting later replies.
+	private data class Ping(
+		val number: Long,
+		val sent: Instant,
+	)
+
+	@Volatile
+	private var lastPing: Ping? = null
+	private val pongs = MutableStateFlow(0L)
 
 	/**
 	 * Orders SUB and UNSUB on this connection: each subscription is subscribed on it exactly once, and
@@ -105,9 +119,6 @@ internal class ProtocolEngineImpl(
 	 * Internal so tests can check that it stays bounded.
 	 */
 	internal val subscribed = HashSet<String>()
-
-	@Volatile
-	private var outstandingPings: Int = 0
 
 	init {
 		closed.invokeOnCompletion {
@@ -213,15 +224,17 @@ internal class ProtocolEngineImpl(
 		commands.enqueue(op)
 	}
 
+	private suspend fun Channel<OutboundCommand>.enqueue(op: ClientOperation) = enqueue(OutboundCommand.Op(op))
+
 	/**
-	 * Queues [op] for the writer. A writer that stopped closed this channel, with the write error as
+	 * Queues [command] for the writer. A writer that stopped closed this channel, with the write error as
 	 * its cause when a write failed, and sending then rethrows that cause; either way the connection
 	 * is gone, so this raises [ConnectionClosedException] and callers treat it as an outage.
 	 */
 	@OptIn(DelicateCoroutinesApi::class)
-	private suspend fun Channel<OutboundCommand>.enqueue(op: ClientOperation) {
+	private suspend fun Channel<OutboundCommand>.enqueue(command: OutboundCommand) {
 		try {
-			send(OutboundCommand.Op(op))
+			send(command)
 		} catch (e: CancellationException) {
 			throw e
 		} catch (e: Throwable) {
@@ -253,6 +266,8 @@ internal class ProtocolEngineImpl(
 			if (remaining != null) commands.enqueue(ClientOperation.UnSubOp(sid, remaining))
 			subscribed += sid
 		}
+		// The handshake owns the first reply, before even a concurrent caller can queue a PING.
+		commands.enqueue(Operation.Ping)
 		writerCommands = commands
 	}
 
@@ -376,27 +391,23 @@ internal class ProtocolEngineImpl(
 						if (out !is ServerOperation) {
 							when (out) {
 								Operation.Pong -> {
-									state.value =
-										state.value.copy(
-											lastPongAt = Clock.System.now().toEpochMilliseconds(),
-											rtt =
-												rttMeasureStart
-													?.let { Clock.System.now() - it }
-													?.inWholeMicroseconds
-													?.toDouble()
-													?.let { it / 1000 },
+									val ping = lastPing ?: continue
+									val number = pongs.value + 1
+									if (number > ping.number) continue
+									val now = clock.now()
+									state.update {
+										it.copy(
+											lastPongAt = now.toEpochMilliseconds(),
+											rtt = if (number == ping.number) (now - ping.sent).inWholeMicroseconds / 1000.0 else null,
 										)
-									rttMeasureStart = null
+									}
+									pongs.value = number
 									initialPong.complete(Unit)
-									outstandingPings = (outstandingPings - 1).coerceAtLeast(0)
 								}
 
 								Operation.Ping -> {
 									send(Operation.Pong)
-									state.value =
-										state.value.copy(
-											lastPingAt = Clock.System.now().toEpochMilliseconds(),
-										)
+									state.update { it.copy(lastPingAt = clock.now().toEpochMilliseconds()) }
 								}
 
 								is Operation.Err -> {
@@ -447,21 +458,6 @@ internal class ProtocolEngineImpl(
 				}
 			}
 
-		runCatching {
-			rttMeasureStart = Clock.System.now()
-			send(Operation.Ping)
-			flushWriter()
-		}.onFailure {
-			if (!closed.isCompleted) {
-				logger.error(it) { "failed to send initial PING to ${address.url}" }
-				state.mutate { phase = ConnectionPhase.Failed }
-				runCatching { stopWriter() }
-				runCatching { transport?.close() }
-				closed.complete(CloseReason.IoError(it))
-			}
-			return
-		}
-
 		val gotPong =
 			select {
 				initialPong.onAwait { true }
@@ -474,11 +470,24 @@ internal class ProtocolEngineImpl(
 		state.mutate { phase = ConnectionPhase.Connected }
 	}
 
-	override suspend fun ping() {
-		outstandingPings++
-		rttMeasureStart = Clock.System.now()
-		send(Operation.Ping)
-	}
+	override suspend fun ping() = send(Operation.Ping)
+
+	override suspend fun roundTrip() =
+		coroutineScope {
+			val commands = writerCommands ?: throw ConnectionClosedException("cannot ping with no connection open")
+			// Closing can interrupt any stage, including a send suspended on a full writer queue.
+			val reply =
+				async(start = CoroutineStart.UNDISPATCHED) {
+					val position = CompletableDeferred<Long>()
+					commands.enqueue(OutboundCommand.RoundTrip(position))
+					val number = position.await()
+					pongs.first { it >= number }
+				}
+			select<Unit> {
+				reply.onAwait { }
+				closed.onAwait { throw ConnectionClosedException("connection closed before PONG") }
+			}
+		}
 
 	override suspend fun flush() = flushWriter()
 
@@ -592,7 +601,14 @@ internal class ProtocolEngineImpl(
 		buffer: TransportWriteBuffer,
 	) {
 		when (cmd) {
-			is OutboundCommand.Op -> parser.encode(cmd.op, buffer)
+			is OutboundCommand.Op -> {
+				if (cmd.op == Operation.Ping) writePing(buffer) else parser.encode(cmd.op, buffer)
+			}
+			is OutboundCommand.RoundTrip -> {
+				val number = writePing(buffer)
+				buffer.flush()
+				cmd.position.complete(number)
+			}
 			is OutboundCommand.Flush -> {
 				runCatching { buffer.flush() }
 					.onSuccess { cmd.ack.complete(Unit) }
@@ -604,25 +620,36 @@ internal class ProtocolEngineImpl(
 		}
 	}
 
+	private suspend fun writePing(buffer: TransportWriteBuffer): Long {
+		val number = (lastPing?.number ?: 0L) + 1
+		lastPing = Ping(number, clock.now())
+		parser.encode(Operation.Ping, buffer)
+		return number
+	}
+
 	private fun startPingHeartbeat() {
 		val interval = pingInterval ?: return
 		if (pingHeartbeatJob?.isActive == true) return
 		pingHeartbeatJob =
 			scope.launch {
+				var seen = pongs.value
+				var unanswered = 0
 				while (isActive && !closed.isCompleted) {
 					delay(interval)
 					if (closed.isCompleted) return@launch
-					val current = outstandingPings
-					if (current >= maxPingsOut) {
-						logger.error { "$current outstanding PING(s) exceeds maxPingsOut=$maxPingsOut; closing stale connection" }
-						if (!closed.isCompleted) {
-							closed.complete(CloseReason.IoError(StaleConnectionException(current)))
-						}
+					// A burst of application PINGs is not a missed heartbeat. Any PONG proves progress.
+					val received = pongs.value
+					if (received != seen) unanswered = 0
+					seen = received
+					if (unanswered >= maxPingsOut) {
+						logger.error { "No PONG for $unanswered heartbeat intervals, closing stale connection" }
+						closed.complete(CloseReason.IoError(StaleConnectionException(unanswered)))
 						runCatching { transport?.close() }
 						return@launch
 					}
-					runCatching { ping() }
-						.onFailure { logger.debug(it) { "heartbeat ping failed" } }
+					// A stalled writer must not suspend the task responsible for detecting the stall.
+					unanswered++
+					writerCommands?.trySend(OutboundCommand.Op(Operation.Ping))
 				}
 			}
 	}
@@ -647,6 +674,11 @@ private sealed interface OutboundCommand {
 	@JvmInline
 	value class Op(
 		val op: ClientOperation,
+	) : OutboundCommand
+
+	@JvmInline
+	value class RoundTrip(
+		val position: CompletableDeferred<Long>,
 	) : OutboundCommand
 
 	@JvmInline

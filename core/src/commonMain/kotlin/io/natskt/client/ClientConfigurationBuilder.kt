@@ -196,13 +196,13 @@ public class ClientConfigurationBuilder internal constructor() {
 	 * [maxPingsOut], this detects half-open / stale connections within roughly
 	 * `pingInterval * (maxPingsOut + 1)`.
 	 *
-	 * Set to `null` to disable the heartbeat entirely (PINGs sent only when the application
-	 * calls [io.natskt.api.NatsClient.ping] or [io.natskt.api.NatsClient.flush]).
+	 * Set to `null` to disable periodic PINGs. The handshake, [io.natskt.api.NatsClient.ping]
+	 * and [io.natskt.api.NatsClient.roundTrip] still send PINGs.
 	 */
 	public var pingInterval: Duration? = 2.minutes
 
 	/**
-	 * Maximum number of unacknowledged PINGs (sent but not yet matched by a PONG) before the
+	 * Maximum number of consecutive heartbeat intervals without a PONG before the
 	 * client treats the connection as stale and surfaces a
 	 * [io.natskt.api.CloseReason.IoError] with a
 	 * [io.natskt.api.StaleConnectionException], triggering reconnect.

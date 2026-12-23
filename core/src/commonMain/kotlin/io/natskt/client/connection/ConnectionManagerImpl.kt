@@ -206,6 +206,8 @@ internal class ConnectionManagerImpl(
 
 	suspend fun ping() = current.value.ping()
 
+	suspend fun roundTrip() = current.value.roundTrip()
+
 	suspend fun drain(timeout: Duration) = current.value.drain(timeout)
 
 	suspend fun flush() = current.value.flush()

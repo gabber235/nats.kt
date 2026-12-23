@@ -1,6 +1,7 @@
 package io.natskt.api.internal
 
 import io.natskt.api.CloseReason
+import io.natskt.api.ConnectionClosedException
 import io.natskt.api.ConnectionState
 import io.natskt.internal.ClientOperation
 import io.natskt.internal.ServerOperation
@@ -24,6 +25,8 @@ internal interface ProtocolEngine {
 
 	suspend fun ping()
 
+	suspend fun roundTrip()
+
 	suspend fun flush()
 
 	/** Begin protocol drain (UNSUBs/Flush) but do NOT close transport; returns when drained or timeout. */
@@ -46,6 +49,8 @@ internal interface ProtocolEngine {
 				override suspend fun start() { }
 
 				override suspend fun ping() { }
+
+				override suspend fun roundTrip(): Unit = throw ConnectionClosedException("no connection open")
 
 				override suspend fun flush() { }
 
