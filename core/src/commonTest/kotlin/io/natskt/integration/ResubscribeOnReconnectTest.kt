@@ -227,6 +227,20 @@ class ResubscribeOnReconnectTest {
 		}
 
 	@Test
+	fun `a round trip fails with its connection and a fresh one reaches the next server`() =
+		withFailover { client, wire, _ ->
+			val broken = wire.connections()
+			wire.failWritesOn.value = broken
+			val failure = withTimeout(5.seconds) { runCatching { client.roundTrip() }.exceptionOrNull() }
+			assertIs<ConnectionClosedException>(failure)
+			withTimeout(20.seconds) {
+				client.connectionState.first { it.phase == ConnectionPhase.Connected && wire.connections() > broken }
+				client.roundTrip()
+			}
+			assertEquals(2, wire.since(broken).count { it.text == "PING" }, "one handshake and one fresh request")
+		}
+
+	@Test
 	fun `requests leave no record of their subscription on the connection`() =
 		withFailover { client, _, _ ->
 			val responder = client.subscribe("resub.echo", replayBuffer = 0, unsubscribeOnLastCollector = false)

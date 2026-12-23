@@ -6,7 +6,8 @@
 - `disconnect()` closes the connection and transport.
 - `drain(timeout)` unsubscribes active subscriptions and flushes the client before returning.
 - `flush()` forces pending operations to the transport.
-- `ping()` updates round-trip timing in `connectionState`.
+- `ping()` requests a timing sample in `connectionState`.
+- `roundTrip()` waits for the server to acknowledge commands queued before it on this connection. Use it after subscribing if the next step requires an active subscription. Set a deadline with `withTimeout`. A disconnect fails the wait with `ConnectionClosedException`.
 
 Typical startup code:
 

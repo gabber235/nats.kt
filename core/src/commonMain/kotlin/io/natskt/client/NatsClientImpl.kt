@@ -378,6 +378,8 @@ internal class NatsClientImpl(
 
 	override suspend fun ping() = connectionManager.ping()
 
+	override suspend fun roundTrip() = connectionManager.roundTrip()
+
 	override suspend fun flush() = connectionManager.flush()
 
 	override suspend fun drain(timeout: Duration) = connectionManager.drain(timeout)

@@ -97,6 +97,12 @@ public interface NatsClient {
 	public suspend fun ping()
 
 	/**
+	 * Sends a PING after earlier commands and waits for its own PONG on this connection.
+	 * Throws [ConnectionClosedException] if the connection ends. The caller sets the timeout.
+	 */
+	public suspend fun roundTrip()
+
+	/**
 	 * Initiate a protocol drain. Unsubscribes on all subscriptions and flushes the transport,
 	 * but does NOT close transport; returns when drained or timeout.
 	 */
