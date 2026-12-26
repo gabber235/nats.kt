@@ -46,7 +46,7 @@ class ReconnectInboxTest {
 					val port = client.serverInfo.value!!.port
 					val current = listOf(first, second).first { it.uri.endsWith(":$port") }
 					val survivor = listOf(first, second).first { it !== current }
-					current.closeAsync()
+					current.close()
 					withTimeout(20.seconds) {
 						client.connectionState.first {
 							it.phase == ConnectionPhase.Connected && client.serverInfo.value

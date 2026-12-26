@@ -192,7 +192,7 @@ internal class SubscriptionImpl(
 		if (!bus.tryEmit(null)) scope.launch { bus.emit(null) }
 	}
 
-	private suspend fun ensureStarted() =
+	private suspend fun ensureStarted(): Unit =
 		lifecycle.withLock {
 			if (closed || isActive.value) return
 			runCatching {
@@ -204,7 +204,7 @@ internal class SubscriptionImpl(
 			isActive.emit(true)
 		}
 
-	private suspend fun ensureStopped() =
+	private suspend fun ensureStopped(): Unit =
 		lifecycle.withLock {
 			logger.trace { "Dropping subscription $sid" }
 			if (!isActive.value) return

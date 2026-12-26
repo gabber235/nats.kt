@@ -11,7 +11,9 @@ import io.ktor.utils.io.writeFully
 import io.natskt.NatsClient
 import io.natskt.api.ConnectionClosedException
 import io.natskt.api.ConnectionPhase
+import io.natskt.api.Message
 import io.natskt.api.Subscription
+import io.natskt.api.internal.InternalNatsApi
 import io.natskt.client.NatsClientImpl
 import io.natskt.client.NatsServerAddress
 import io.natskt.client.SocketKeepAliveConfig
@@ -244,7 +246,7 @@ class ResubscribeOnReconnectTest {
 	fun `requests leave no record of their subscription on the connection`() =
 		withFailover { client, _, _ ->
 			val responder = client.subscribe("resub.echo", replayBuffer = 0, unsubscribeOnLastCollector = false)
-			launch { responder.messages.collect { client.publish(it.replyTo!!, it.data) } }
+			collectAttached(responder) { client.publish(it.replyTo!!, it.data) }
 
 			repeat(300) { client.request("resub.echo", "ping".encodeToByteArray()) }
 
@@ -270,7 +272,7 @@ internal class Outage(
 		wire.connectsAllowed.value = false
 		val current = serverInUse()
 		stopped = current
-		current.closeAsync()
+		current.close()
 		withTimeout(10.seconds) { client.connectionState.first { it.phase != ConnectionPhase.Connected } }
 	}
 
@@ -300,8 +302,8 @@ internal class Outage(
 private fun withFailover(
 	reconnectDebounce: Duration = 500.milliseconds,
 	block: suspend CoroutineScope.(ApiNatsClient, WireLog, Outage) -> Unit,
-) = RemoteNatsHarness.runBlocking(enableJetStream = false) { first ->
-	RemoteNatsHarness.withServer(enableJetStream = false) { second ->
+) = RemoteNatsHarness.runBlocking { first ->
+	RemoteNatsHarness.withServer { second ->
 		val clientScope = CoroutineScope(SupervisorJob() + Dispatchers.Default + CoroutineExceptionHandler { _, _ -> })
 		val wire = WireLog()
 		val client =
@@ -322,10 +324,20 @@ private fun withFailover(
 	}
 }
 
-private fun CoroutineScope.collect(subscription: Subscription): Channel<String> {
+private suspend fun CoroutineScope.collect(subscription: Subscription): Channel<String> {
 	val received = Channel<String>(Channel.UNLIMITED)
-	launch { subscription.messages.collect { received.send(it.data!!.decodeToString()) } }
+	collectAttached(subscription) { received.send(it.data!!.decodeToString()) }
 	return received
+}
+
+/** Returns once the collector is attached: without a replay, a message that arrives earlier is dropped. */
+@OptIn(InternalNatsApi::class)
+private suspend fun CoroutineScope.collectAttached(
+	subscription: Subscription,
+	action: suspend (Message) -> Unit,
+) {
+	launch { subscription.messages.collect(action) }
+	withTimeout(5.seconds) { subscription.collectors.first { it > 0 } }
 }
 
 private suspend fun publishFrom(

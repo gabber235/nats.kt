@@ -1,34 +1,23 @@
 plugins {
-    alias(libs.plugins.natskt.kmp)
+	alias(libs.plugins.kotlin.multiplatform)
 }
 
 kotlin {
-    explicitApi()
-    allTargets()
+	explicitApi()
 
-    sourceSets {
-        commonMain.dependencies {
-			implementation(libs.whyoleg.cryptography.core)
+	sourceSets {
+		commonMain.dependencies {
+			implementation(libs.cryptography.core)
 		}
 
-        commonTest.dependencies {
+		commonTest.dependencies {
 			implementation(kotlin("test"))
+			implementation(libs.cryptography.provider.jdk)
 			implementation(libs.kotlinx.coroutines.test)
-			implementation(projects.natsktCrypto)
 		}
 
 		jvmTest.dependencies {
-			implementation("io.nats:nkeys-java:2.1.1")
+			implementation(libs.nkeys.java)
 		}
-    }
-}
-
-mavenPublishing {
-	coordinates(artifactId = "natskt-nkeys")
-	publishToMavenCentral()
-
-	pom {
-		name = "NATS Kotlin Client - NKeys"
-		description = "Part of natskt-core"
 	}
 }

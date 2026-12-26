@@ -78,7 +78,7 @@ class SubscribeOnClosedClientTest {
 				client.connect().getOrThrow()
 				val before = client.subscribe("outage.before", replayBuffer = 0, unsubscribeOnLastCollector = false)
 
-				server.closeAsync()
+				server.close()
 				withTimeout(10.seconds) { client.connectionState.first { it.phase != ConnectionPhase.Connected } }
 				val during = client.subscribe("outage.during", replayBuffer = 0, unsubscribeOnLastCollector = false)
 
@@ -109,7 +109,7 @@ class SubscribeOnClosedClientTest {
 			val collector = async { runCatching { subscription.messages.collect { } } }
 			withTimeout(5.seconds) { subscription.collectors.first { it > 0 } }
 
-			server.closeAsync()
+			server.close()
 			// A reconnect attempt failed, so the client waits between attempts with no socket to close.
 			withTimeout(10.seconds) { client.connectionState.first { it.phase == ConnectionPhase.Failed } }
 			client.disconnect()
