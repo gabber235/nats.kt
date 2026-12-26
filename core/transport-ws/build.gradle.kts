@@ -1,33 +1,20 @@
 plugins {
-    alias(libs.plugins.natskt.kmp)
+	alias(libs.plugins.kotlin.multiplatform)
 }
 
 kotlin {
-    explicitApi()
-    allTargets()
+	explicitApi()
 
-    sourceSets {
-        val commonMain by getting {
-            dependencies {
-                implementation(projects.natsktCoreCommon)
-                implementation(libs.whyoleg.secureRandom)
-                implementation(libs.kotlinx.coroutines.core)
+	sourceSets {
+		commonMain.dependencies {
+			implementation(projects.natsktCoreCommon)
+			implementation(libs.cryptography.random)
+			implementation(libs.kotlinx.coroutines.core)
 
-                implementation(libs.ktor.io)
-                implementation(libs.ktor.network)
-                implementation(libs.ktor.client.core)
-                implementation(libs.ktor.client.websockets)
-            }
-        }
-    }
-}
-
-mavenPublishing {
-	coordinates(artifactId = "natskt-transport-ws")
-	publishToMavenCentral()
-
-	pom {
-		name = "NATS Kotlin Client - WebSocket transport"
-		description = "Part of natskt-core"
+			implementation(libs.ktor.io)
+			implementation(libs.ktor.network)
+			implementation(libs.ktor.client.core)
+			implementation(libs.ktor.client.websockets)
+		}
 	}
 }

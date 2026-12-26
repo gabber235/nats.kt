@@ -7,8 +7,8 @@ import io.ktor.util.collections.ConcurrentMap
 import io.ktor.utils.io.ByteChannel
 import io.ktor.utils.io.ByteReadChannel
 import io.ktor.utils.io.ByteWriteChannel
+import io.ktor.utils.io.readBuffer
 import io.ktor.utils.io.readByte
-import io.ktor.utils.io.readRemaining
 import io.ktor.utils.io.writeByte
 import io.natskt.api.CloseReason
 import io.natskt.api.ConnectionClosedException
@@ -363,7 +363,7 @@ class ProtocolEngineImplWriterTest {
 			block(channel)
 			channel.flush()
 			channel.close()
-			writes.add(channel.readRemaining().readByteArray())
+			writes.add(channel.readBuffer().readByteArray())
 		}
 
 		override suspend fun flush() {
