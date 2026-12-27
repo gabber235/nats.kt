@@ -1,120 +1,53 @@
-# NATS.kt 🚀
+# NATS.kt for Typewriter
 
-> **A fully multiplatform, Ktor-based NATS client in pure Kotlin**
+A fork of [n-hass/nats.kt](https://github.com/n-hass/nats.kt), the Kotlin client for [NATS](https://nats.io),
+based on its release **0.9.2**. It carries fixes that release does not have and builds only what
+[Typewriter](https://github.com/gabber235/Typewriter) uses: the JVM target of the core client and JetStream.
+For how to use the client, read [upstream's documentation](https://n-hass.github.io/nats.kt/).
 
-[![Kotlin](https://img.shields.io/badge/kotlin-multiplatform-blue.svg?logo=kotlin)](https://kotlinlang.org/docs/multiplatform.html)
-[![License](https://img.shields.io/badge/license-Apache%202.0-green.svg)](LICENSE)
-[![Status](https://img.shields.io/badge/status-active%20development-yellow.svg)](#development-status)
-[![CI Tests](https://github.com/n-hass/nats.kt/actions/workflows/tests.yml/badge.svg?branch=main)](https://github.com/n-hass/nats.kt/actions/workflows/tests.yml)
+The `typewriter` branch holds the fork.
 
-**NATS.kt** is a high-performance NATS client built specifically for Kotlin Multiplatform. Powered by Ktor's networking stack, it brings NATS messaging to every platform Kotlin supports - including servers, mobile apps, browsers and native applications.
+## Why the fork exists
 
-- **Universal Platform Support**: Deploy your NATS-powered applications anywhere Kotlin runs
-- **Transport Flexibility**: TCP and WebSocket transports supported
-- **Coroutines**: Coroutine-based API
-- **DSL-style usage**: Clean Kotlin API with a configuration DSL
-- **Built on Ktor**: Leverage Ktor's stability for networking capabilities and performance
+No upstream release has these changes yet. Drop each one when a release solves it, and the fork once none is left.
 
-## 🎯 Supported Platforms
+| Change | Without it |
+|---|---|
+| Subscriptions are sent again after a reconnect | A subscription looks active after a reconnect and receives nothing |
+| A subscription that falls behind ends with `SlowConsumerException` | Messages are dropped without a sign |
+| `KeyValueBucket.watchEvents` reports when a watch caught up | A caller cannot tell replayed entries from live ones |
+| A push consumer whose heartbeats stop ends with `JetStreamHeartbeatException` ([upstream issue 19](https://github.com/n-hass/nats.kt/issues/19)) | A watch the server dropped stalls forever |
+| A failed JetStream reply inbox is replaced, and a request waits until its inbox is attached | Replies are lost and requests time out |
+| A publish is sent again only when no stream answered | A publish that timed out can be stored twice, and a refused one is tried three times |
+| `NatsClient.roundTrip` waits for the PONG of its own PING | A caller cannot know that the server processed its subscriptions |
+| `NUID` is safe to call from many threads | Two requests can share an inbox and receive each other's replies |
+| kotlinx serialization stays on 1.11 | Typewriter holds that version, since 1.12 refuses JSON nested deeper than 400 levels |
 
-| Platform | Support |
-|----------|--------|
-| JVM | Full |
-| Android | Full |
-| iOS (ARM64) | Full |
-| iOS Simulator (ARM64) | Full |
-| macOS (ARM64) | Full |
-| Linux (x64) | Full |
-| Linux (ARM64) | Full |
-| JavaScript (Browser) | Full |
-| JavaScript (Node.js) | Full |
-| WasmJS | Full |
+## How Typewriter uses it
 
-**Minimum JVM**: 17
+Gradle builds the fork from source at a Git tag, through `sourceControl` in Typewriter's
+`services/settings.gradle.kts`. The `nats` version in `services/libs.versions.toml` names the tag. That brings
+these limits:
 
-**Minimum Kotlin**: 2.2
+- A library project has the name of the artifact it replaces, because Gradle matches on the project name.
+- The fork cannot contain an included build.
+- Its build runs inside Typewriter's, so it declares no target, plugin or publication that Typewriter does not need.
 
-## 🏃 Quick Start
+Nothing is published. To release a change, push a tag for the commit and name it in Typewriter.
 
-### Installation
+## Development
 
-Gradle:
+`nix develop` provides the JDK, `nats-server` and `openssl`. The tests start their own servers.
 
-```kotlin
-commonMain.dependencies {
-	implementation("io.github.n-hass:natskt-platform:0.9.1")
-}
+```sh
+./gradlew spotlessApply   # format
+./gradlew spotlessCheck jvmTest
 ```
 
-### Basic Usage
+The library sources keep upstream's directories and formatting, so its changes merge without conflicts. To take a
+new release, merge its tag into `typewriter`, keep the files this fork deleted out, and update
+`CLIENT_VERSION` and the table above.
 
-```kotlin
-import io.natskt.NatsClient
+## License
 
-// Simple connection
-val client = NatsClient("nats://localhost:4222")
-client.connect()
-
-// Advanced configuration
-val client = NatsClient {
-    server = "nats://localhost:4222"
-    transport = TcpTransport
-}
-
-val client = NatsClient {
-    server = "ws://localhost:4222"
-    transport = WebSocketTransport.Factory(CIO)
-}
-
-// Subscribe to messages
-val subscription = client.subscribe("orders.new")
-subscription.messages.collect { message ->
-    println("Received: ${message.data}")
-}
-```
-
-## 📋 Feature Coverage
-
-NATS.kt is under **active development**.
-
-| Feature                               | Status | Notes                    |
-|---------------------------------------|--|------------------------------|
-| **Core Protocol**                     |  |                              |
-| Multiplatform TCP/WebSocket transport |✅ |                              |
-| Authentication                        |✅ | * See security notice below! |
-| Publish/Subscribe                     |✅ |                              |
-| Request/Reply                         |✅ |                              |
-| **Jetstream**                         |  |                              |
-| Basic API client                      |✅ |                              |
-| Pull consumer                         |✅ |                              |
-| Push consumer                         |🟠 | Functional, missing server liveness timeout  |
-| Key-Value Store                       |✅ |                              |
-| Object Store                          |✅ |                              |
-| **JetStream Management**              |  |                              |
-| Streams                               | ✅ |                              |
-| Consumers                             | ✅ |                              |
-
-**Legend**: ✅ Complete | 🟠 Partially Complete | 🚧 In Progress |  ❌ Planned
-
-## 🧪 Examples
-
-Check out our [examples directory](examples/) for comprehensive usage examples:
-- [Basic Subscribe](examples/subscribe/) - Simple message subscription
-- [Requests](examples/request/) - Making requests with core NATS
-- [JetStream](examples/jetstream/) - Using the JetStream management API and binding to a consumer
-- [Custom Credentials](examples/custom-credentials/) - Providing custom authentication credentials for use with auth-callout
-
-More coming soon!
-
-## 📄 License
-
-NATS.kt is released under the [Apache 2.0 License](LICENSE).
-
-## 🙏 Acknowledgments
-
-- **[Dimensional-Fun NATS.kt](https://github.com/dimensional-fun/nats.kt/tree/main)** - For some foundational code and inspiration
-- **[Ktor](https://ktor.io)** - The networking foundation
-
----
-
-**Ready to build the next generation of distributed Multiplatform applications?** Star ⭐ this repo and join our community!
+[Apache 2.0](LICENSE), like upstream.

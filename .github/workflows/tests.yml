@@ -1,22 +1,22 @@
-name: tests.yml
+name: tests
 on:
     push:
-        branches: [main]
+        branches: [typewriter]
     pull_request:
-        types: [opened, synchronize, reopened]
+
+permissions:
+    contents: read
+
+concurrency:
+    group: tests-${{ github.ref }}
+    cancel-in-progress: true
 
 jobs:
     test:
         runs-on: ubuntu-latest
+        timeout-minutes: 20
         steps:
-            - uses: actions/checkout@v5
-            - uses: cachix/install-nix-action@v31
-            - name: set parallel test prop
-              run: echo "natskt.test.parallel=1" >> gradle.properties && cat gradle.properties
-            - name: Spotless check
-              run: nix develop .#ci -c gradle spotlessCheck -P'org.gradle.jvmargs=-Xmx512Mi -XX:MaxPermSize=512Mi'
-            - name: JVM tests
-              run: nix develop .#ci -c dev/test-retry.sh
-            # can't run Native tests. Gradle daemon crashes - suspect compiler getting OOM killed in link stage (:core:linkDebugTestLinuxX64)
-#            - name: KMP tests - linuxX64
-#              run: nix develop .#ci -c gradle linuxX64Test --no-parallel
+            - uses: actions/checkout@v7
+            - uses: cachix/install-nix-action@v32
+            - name: Check the formatting and run the tests
+              run: nix develop -c ./gradlew spotlessCheck jvmTest --continue
