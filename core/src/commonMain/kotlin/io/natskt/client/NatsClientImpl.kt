@@ -257,7 +257,6 @@ internal class NatsClientImpl(
 		subject.throwOnInvalidSubject()
 		val inboxSubject = configuration.createInbox()
 		val sid = sidAllocator.fetchAndAdd(1).toString()
-		var subscribed = true
 
 		requestLimiter?.acquire()
 
@@ -275,20 +274,7 @@ internal class NatsClientImpl(
 					val pending = PendingRequest(cont)
 					pendingRequests[sid] = pending
 
-					cont.invokeOnCancellation {
-						if (pendingRequests.remove(sid) != null) {
-							suspend {
-								connectionManager.send(ClientOperation.UnSubOp(sid, null))
-								subscribed = false
-							}.startCoroutine(
-								object : Continuation<Unit> {
-									override val context = cont.context
-
-									override fun resumeWith(result: Result<Unit>) { }
-								},
-							)
-						}
-					}
+					cont.invokeOnCancellation { pendingRequests.remove(sid) }
 
 					suspend {
 						publishUnchecked(subject, message, headers, replyTo = inboxSubject)
@@ -298,7 +284,6 @@ internal class NatsClientImpl(
 
 							override fun resumeWith(result: Result<Unit>) {
 								if (result.isFailure) {
-									subscribed = false
 									val error = result.exceptionOrNull()
 									if (error != null && pendingRequests.remove(sid) != null && cont.isActive) {
 										cont.resumeWithException(error)
@@ -311,11 +296,13 @@ internal class NatsClientImpl(
 			}
 		} finally {
 			pendingRequests.remove(sid)
-			if (subscribed) {
+			// However the request ended, its caller may be cancelled by now, and a cancelled coroutine gives
+			// up the moment the send has to wait for a busy writer, which would leave the inbox subscribed.
+			withContext(NonCancellable) {
 				try {
 					connectionManager.send(ClientOperation.UnSubOp(sid, null))
 				} catch (_: Throwable) {
-					// ignore
+					// The connection ended, and the inbox with it.
 				}
 			}
 			requestLimiter?.release()

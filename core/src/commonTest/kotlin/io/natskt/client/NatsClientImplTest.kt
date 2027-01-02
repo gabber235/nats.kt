@@ -13,8 +13,12 @@ import io.natskt.internal.ClientOperation
 import io.natskt.internal.ServerOperation
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.test.runCurrent
 import kotlinx.coroutines.test.runTest
+import kotlinx.coroutines.yield
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -70,6 +74,32 @@ class NatsClientImplTest {
 		}
 
 	@Test
+	fun `a request cancelled while the writer is busy still unsubscribes its inbox`() =
+		runTest {
+			val (client, engine) = newClient(this.backgroundScope)
+			engine.beforeSend = { if (it is ClientOperation.UnSubOp) yield() }
+
+			val request = launch { client.request("demo", null) }
+			runCurrent()
+			request.cancelAndJoin()
+
+			assertEquals(engine.subscribed(), engine.unsubscribed())
+			assertEquals(1, engine.subscribed().size)
+		}
+
+	@Test
+	fun `a request whose publish fails still unsubscribes its inbox`() =
+		runTest {
+			val (client, engine) = newClient(this.backgroundScope)
+			engine.beforeSend = { if (it is ClientOperation.PubOp) error("refused") }
+
+			assertFailsWith<IllegalStateException> { client.request("demo", null) }
+
+			assertEquals(engine.subscribed(), engine.unsubscribed())
+			assertEquals(1, engine.subscribed().size)
+		}
+
+	@Test
 	fun `dsl builder produces nats client`() {
 		val client = NatsClient { server = "nats://localhost:4222" }
 		val impl = client as NatsClientImpl
@@ -85,6 +115,13 @@ class NatsClientImplTest {
 
 	private class FakeProtocolEngine : ProtocolEngine {
 		val sent = mutableListOf<ClientOperation>()
+
+		/** Runs before an operation counts as sent, to make it wait or fail. */
+		var beforeSend: suspend (ClientOperation) -> Unit = {}
+
+		fun subscribed() = sent.filterIsInstance<ClientOperation.SubOp>().map { it.sid }
+
+		fun unsubscribed() = sent.filterIsInstance<ClientOperation.UnSubOp>().map { it.sid }
 
 		override val serverInfo = MutableStateFlow<ServerOperation.InfoOp?>(null)
 
@@ -103,6 +140,7 @@ class NatsClientImplTest {
 		override val closed: CompletableDeferred<CloseReason> = CompletableDeferred()
 
 		override suspend fun send(op: ClientOperation) {
+			beforeSend(op)
 			sent += op
 		}
 
